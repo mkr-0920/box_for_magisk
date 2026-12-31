@@ -1,0 +1,162 @@
+#!/system/bin/sh
+# Only the applied state describes a live interface. The saved preferences and
+# runtime YAML can already refer to the next start when we stop or check.
+box_run=/data/adb/box/run
+net_state="$box_run/network.state"
+net_boot=$(cat /proc/sys/kernel/random/boot_id) || return 1
+
+network_read() {
+  [ -s "$net_state" ] || return 1
+  read -r saved_boot saved_pid bin_name network_mode ipv6 tun_device tun_table \
+    box_user box_group redir_port tproxy_port fake_ip_range quic < "$net_state" || return 1
+  [ "$saved_boot" = "$net_boot" ] && [ -n "$quic" ]
+}
+
+# Read only direct children of tun in BoxManager's block YAML, not device:
+# fields in other inbounds or proxy definitions.
+mihomo_tun() {
+  box_policy_awk '
+    /^tun:[[:space:]]*$/ { tun=1; next }
+    /^[^[:space:]#]/ { tun=0 }
+    tun && $1 !~ /^#/ && NF {
+      match($0, /^[[:space:]]+/)
+      if (!indent) indent=RLENGTH
+      if (RLENGTH != indent) next
+      if ($1 == "device:") device=$2
+      if ($1 == "iproute2-table-index:") table=$2
+    }
+    END {
+      if (table == "") table=2022
+      if (device !~ /^[a-zA-Z0-9_.-]+$/ || length(device)>15 || table !~ /^[0-9]+$/) exit 1
+      print device, table == 0 ? 2022 : table
+    }' "$1"
+}
+
+probe_tun_device() {
+  ip -o link show dev "$tun_device" 2>/dev/null | grep -Eq '<([^>]*,)?UP[,>]' || return 1
+  [ "$tun_table" != - ] || return 0
+  ip -4 route show table "$tun_table" dev "$tun_device" 2>/dev/null | grep -q . || return 1
+  # Android's ip may resolve a table number to the name assigned by netd.
+  local alias
+  alias=$(box_policy_awk -v id="$tun_table" '$1 == id {print $2; exit}' /data/misc/net/rt_tables 2>/dev/null)
+  ip -4 rule show | box_policy_awk -v id="$tun_table" -v name="$alias" '
+    {for (i=1; i<NF; i++) if ($i=="lookup" && ($(i+1)==id || $(i+1)==name)) found=1}
+    END {exit !found}'
+}
+
+check_family() {
+  local ipt="$1"
+  case "$network_mode" in
+    tun|mixed)
+      "$ipt" -C FORWARD -j BOX_TUN &&
+      "$ipt" -C BOX_TUN -i "$tun_device" -j ACCEPT &&
+      "$ipt" -C BOX_TUN -o "$tun_device" -j ACCEPT || return 1
+      ;;
+  esac
+  case "$network_mode" in
+    redirect|mixed|enhance)
+      if [ "$ipt" = iptables ]; then
+        "$ipt" -t nat -C OUTPUT -j BOX_LOCAL &&
+        "$ipt" -t nat -C PREROUTING -j BOX_EXTERNAL || return 1
+      fi
+      ;;
+  esac
+  case "$network_mode" in
+    tproxy|enhance)
+      "$ipt" -t mangle -C OUTPUT -j BOX_LOCAL &&
+      "$ipt" -t mangle -C PREROUTING -j BOX_EXTERNAL || return 1
+      ;;
+  esac
+  return 0
+}
+
+# Retry only read-only probes, not rule installation. Android builds differ
+# in their support for -w. The whole family shares one 1.4 s wait budget.
+check_rules() {
+  local delay output
+  for delay in 0 0.2 0.4 0.8; do
+    [ "$delay" = 0 ] || sleep "$delay"
+    if output=$(check_family "$1" 2>&1); then
+      return 0
+    fi
+    case "$output" in
+      *"Another app is currently holding the xtables lock"*|\
+      *"xtables.lock: Try again"*|*"xtables.lock: Resource temporarily unavailable"*)
+        continue ;;
+      ""|*"Bad rule (does a matching rule exist"*|*"No chain/target/match by that name"*)
+        echo "Missing $network_mode $2 rules. $output" >&2 ;;
+      *) echo "Cannot verify $network_mode $2 rules: $output" >&2 ;;
+    esac
+    return 1
+  done
+  echo "BOX_XTABLES_BUSY: $1 lock busy; $network_mode $2 check deferred." >&2
+  return 75
+}
+
+network_forwarding_disabled() {
+  case "$network_mode" in
+    tun|mixed)
+      [ "$(cat /proc/sys/net/ipv4/ip_forward 2>/dev/null)" = 1 ] || return 0
+      if [ "$ipv6" = true ] && [ -e /proc/sys/net/ipv6/conf/all/forwarding ]; then
+        [ "$(cat /proc/sys/net/ipv6/conf/all/forwarding 2>/dev/null)" = 1 ] || return 0
+      fi
+      ;;
+  esac
+  return 1
+}
+
+network_repair_forwarding() {
+  network_read && [ "$saved_pid" = "$(box_policy_pid)" ] || return 1
+  case "$network_mode" in
+    tun|mixed) ;;
+    *) return 0 ;;
+  esac
+  if [ "$(cat /proc/sys/net/ipv4/ip_forward 2>/dev/null)" != 1 ]; then
+    (echo 1 > /proc/sys/net/ipv4/ip_forward) 2>/dev/null &&
+      [ "$(cat /proc/sys/net/ipv4/ip_forward 2>/dev/null)" = 1 ] || {
+        echo 'Failed to restore IPv4 forwarding.' >&2
+        return 1
+      }
+    echo 'Restored /proc/sys/net/ipv4/ip_forward=1.' >&2
+  fi
+  if [ "$ipv6" = true ] && [ -e /proc/sys/net/ipv6/conf/all/forwarding ] &&
+     [ "$(cat /proc/sys/net/ipv6/conf/all/forwarding 2>/dev/null)" != 1 ]; then
+    (echo 1 > /proc/sys/net/ipv6/conf/all/forwarding) 2>/dev/null &&
+      [ "$(cat /proc/sys/net/ipv6/conf/all/forwarding 2>/dev/null)" = 1 ] || {
+        echo 'Failed to restore IPv6 forwarding.' >&2
+        return 1
+      }
+    echo 'Restored /proc/sys/net/ipv6/conf/all/forwarding=1.' >&2
+  fi
+  return 0
+}
+
+network_check() {
+  network_read && [ "$saved_pid" = "$(box_policy_pid)" ] || {
+    echo 'Box process and applied network state do not match.' >&2
+    return 1
+  }
+  box_policy_check_freezer "$saved_pid" || return 1
+  case "$network_mode" in
+    tun|mixed)
+      probe_tun_device || {
+        echo "TUN interface or policy route missing: $tun_device, table $tun_table" >&2
+        return 1
+      }
+      [ "$(cat /proc/sys/net/ipv4/ip_forward)" = 1 ] || {
+        echo 'IPv4 forwarding is disabled.' >&2
+        return 1
+      }
+      if [ "$ipv6" = true ] && [ -e /proc/sys/net/ipv6/conf/all/forwarding ]; then
+        [ "$(cat /proc/sys/net/ipv6/conf/all/forwarding)" = 1 ] || {
+          echo 'IPv6 forwarding is disabled.' >&2
+          return 1
+        }
+      fi
+      ;;
+  esac
+  check_rules iptables IPv4 || return $?
+  if [ "$ipv6" = true ]; then
+    check_rules ip6tables IPv6 || return $?
+  fi
+}

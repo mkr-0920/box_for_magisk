@@ -6,8 +6,8 @@ This project is not responsible for damage to devices or SD cards, or for burned
 If you have no idea how to configure this module, you may need applications such as **ClashForAndroid, ClashMetaForAndroid, v2rayNG, Surfboard, SagerNet, AnXray, NekoBox,** etc.
 
 ## Installation
-- Download the module ZIP from [Releases](https://github.com/taamarin/box_for_magisk/releases) and install it through `Magisk/KernelSU`. During installation, you will be asked whether to download the complete package. You can either download it all at once or download the files separately later. Reboot your device after installation.
-- This module supports direct updates through `Magisk/KernelSU Manager`; updates take effect without rebooting the device.
+- Install the module ZIP through Magisk, KernelSU or APatch, then reboot. The installer does not download cores. Upgrades keep existing cores and configurations.
+- On a fresh install, open Overview to install Mihomo, add a subscription or import an existing configuration, then start the proxy.
 
 ### Kernel Updates
 This module includes the following kernels:
@@ -49,6 +49,7 @@ su -c /data/adb/box/scripts/box.tool all
 ### Core configuration
 - For information about selecting a core with `bin_name`, see **Kernel Updates**.
 - Customize each core's configuration file. The service checks it at startup; see `/data/adb/box/run/runs.log` for service logs.
+- For Mihomo, edit the source file (`clash/config.yaml` by default). Box generates `clash/.box-runtime.yaml` on startup and reload. Leave the default blacklist empty to keep your own TUN filters. After changing network settings, restart the service and use `su -c '/data/adb/box/scripts/box.iptables check'` to check the live TUN interface, route and forwarding rules.
 - **Tip:** `clash` and `sing-box` include scripts for transparent proxying. For further configuration, see the official documentation: [Clash](https://github.com/Dreamacro/clash/wiki/configuration) (the master branch has been deleted) and [sing-box](https://sing-box.sagernet.org/configuration/outbound).
 
 ### App, process, and interface filters
@@ -76,28 +77,37 @@ su -c /data/adb/box/scripts/box.tool all
 - If you are unsure which interface name to use, run `ifconfig` in a terminal to identify it.
 
 ### Schedule automatic Geo and subscription updates
-- Edit `/data/adb/box/settings.ini` and set `run_crontab="true"`.
-- Set `update_geo="true"` and/or `update_subscription="true"` to enable the updates you want. The `subs` command documents subscription updates for `clash` only.
-- Set `interva_update` to your preferred cron schedule. The default is `0 0,6,12,18 * * *` (four times a day), not `@daily`.
-- Optional custom cron tasks can be added to `/data/adb/box/crontab.cfg`.
-- Save the changes to the configuration file.
-- To start the scheduled job and trigger updates, run:
+- Choose the sources, schedule and Geo option in the Subscriptions page. Initial settings are imported from `settings.ini`. The default schedule is `0 0,6,12,18 * * *` (four times a day).
+- To enable the saved schedule, run:
 
 ```shell
   # Start the scheduled job
   su -c /data/adb/box/scripts/box.service cron
 ```
 
-- This command starts the scheduler. Geo and subscription updates run according to the configured schedule and enabled update options.
+- The daemon runs the enabled updates on schedule even when the proxy is stopped.
 - To run an update manually, use `su -c /data/adb/box/scripts/box.tool geox`, `subs`, or `geosub`.
 
 ## Start and Stop
-### Manual mode
-- To manage BFM by running commands manually, create `/data/adb/box/manual`. In this mode, BFM will not start automatically when the device boots, and you cannot start or stop the service through Magisk/KernelSU Manager.
-- Changes to system files require appropriate permissions. Make manual changes with care.
+### Automatic startup
+Set `auto_start=false` in `/data/adb/box/settings.ini` to disable boot and network-triggered starts. The default is `true`. You can also use:
 
-### Start and stop the management service
-- The BFM service script is `/data/adb/box/scripts/box.service`.
+```shell
+su -c 'sbfr autostart off'
+su -c 'sbfr autostart on'
+su -c 'sbfr autostart status'
+```
+
+If `sbfr` is unavailable, use `/data/adb/box/scripts/box.tool autostart off` (or `on`, `status`). Saving the preference does not change the running service. Manual commands and the module action button remain available. Enabled network stop policies can still stop a manually started service.
+
+`manager_service_control=true` independently allows enabling the module in the manager to start the service immediately. Disabling or removing the module always stops it. The KernelSU/APatch module WebUI provides a local service-control page and startup switch that work while the proxy is stopped, plus a link to the core dashboard. Magisk users can use settings, commands or the module action button.
+
+Upgrades preserve startup preferences even when other settings are not restored. Legacy `/data/adb/box/manual` is migrated to disabled automatic startup and manager-start linkage. For script-only upgrades, it supplies defaults only for missing new keys; explicit new keys take precedence.
+
+### Start and stop the proxy
+Use `su -c 'sbfr start'` or `su -c 'sbfr stop'` to control the proxy through the resident Box daemon. Closing the WebUI leaves the daemon and accepted jobs running. If the daemon is offline, `su -c '/data/adb/box/scripts/box.api daemon-start'` restores it without starting the proxy. Disable the module to stop both.
+
+The low-level commands below bypass the daemon's command queue. Use them only for troubleshooting:
 
 ```shell
 # Start BFM

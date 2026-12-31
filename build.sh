@@ -1,4 +1,13 @@
 #!/bin/sh
 
-# sed -i "s/$(grep -oP 'version=\K[^ ]+' module.prop)/$(cat module.prop | grep 'version=' | awk -F '=' '{print $2}')($(git log --oneline -n 1 | awk '{print $1}'))/g" module.prop
-zip -r -o -X -ll box_for_root-$(cat module.prop | grep 'version=' | awk -F '=' '{print $2}').zip ./ -x '.git/*' -x 'CHANGELOG.md' -x 'update.json' -x 'build.sh' -x '.github/*' -x 'docs/*'
+set -eu
+version=$(sed -n 's/^version=//p' module.prop | tr -d '\r')
+archive="box_for_root-${version:?missing module version}.zip"
+test -s box/tools/box-manager.dex && test -s box/tools/ctwap-dns.dex || {
+  echo "Missing Android backend. See tools/box-manager and tools/ctwap-dns." >&2
+  exit 1
+}
+
+# Normalize scripts from Windows checkouts, but never run newline conversion on DEX.
+zip -r -o -X -ll "$archive" META-INF box webroot action.sh box_service.sh customize.sh module.prop sbfr uninstall.sh LICENSE README.md -x 'box/tools/*.dex'
+zip -o -X "$archive" box/tools/*.dex

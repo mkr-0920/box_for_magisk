@@ -49,3 +49,14 @@ is_allowed_wifi() {
   done
   return 1
 }
+
+get_mobile_apn() {
+  local snapshot netid network apn
+  snapshot=$(dumpsys connectivity 2>/dev/null | grep -e 'Active default network:' -e 'NetworkAgentInfo{network{')
+  netid=$(printf '%s\n' "$snapshot" | sed -n 's/.*Active default network: //p' | head -n 1)
+  case "$netid" in ''|*[!0-9]*) return 0 ;; esac
+  network=$(printf '%s\n' "$snapshot" | grep -F "NetworkAgentInfo{network{${netid}}" | head -n 1)
+  [ -n "$network" ] || return 0
+  apn=$(printf '%s\n' "$network" | sed -n 's/.*ni{[Mm][Oo][Bb][Ii][Ll][Ee][^}]*extra:[[:space:]]*\([^}]*\)}.*/\1/p' | sed 's/[[:space:]]*$//' | tr -cd 'a-zA-Z0-9_.-')
+  [ -n "$apn" ] && printf '%s\n' "$apn"
+}

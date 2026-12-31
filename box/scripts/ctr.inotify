@@ -1,4 +1,5 @@
 #!/system/bin/sh
+[ ! -f /data/adb/box/run/manager-suspended.json ] || exit 0
 # Validate settings.ini
 if ! /system/bin/sh -n /data/adb/box/settings.ini 2>"/data/adb/box/run/settings_err.log"; then
   echo "Err: settings.ini contains a syntax error" | tee -a "/data/adb/box/run/settings_err.log"
@@ -29,8 +30,9 @@ if [ "$events" != "w" ]; then
 fi
 
 source "${base_dir}/settings.ini"
+. "${scripts_dir}/box.policy" || exit 1
 
-if [ "$enable_network_service_control" != "true" ]; then
+if [ "$enable_network_service_control" != "true" ] || ! box_policy_module_enabled "$module_dir"; then
     exit 0
 fi
 
@@ -43,6 +45,28 @@ log_msg() {
     else
       echo "$(date '+%Y-%m-%d %H:%M:%S') - $1" >> "$log_file"
     fi
+  fi
+}
+
+start_network_service() {
+  if ! box_policy_can_start "$module_dir"; then
+    log_msg "Startup skipped: auto_start is off/invalid or module is disabled"
+    return 0
+  fi
+  if "$scripts_dir/box.tool" service start >> "$log_file" 2>&1; then
+    log_msg "Action: Service started"
+  else
+    log_msg "Action: Service startup failed"
+    return 1
+  fi
+}
+
+stop_network_service() {
+  if "$scripts_dir/box.tool" service stop >> "$log_file" 2>&1; then
+    log_msg "Action: Service stopped"
+  else
+    log_msg "Action: Service stop failed"
+    return 1
   fi
 }
 
@@ -89,7 +113,7 @@ get_current_ip() {
 
 check_module_service() {
   if [ "$enable_network_service_control" = "true" ]; then
-    if [ -f "$box_pid" ]; then
+    if box_policy_running; then
       current_state="enabled"
     else
       current_state="disabled"
@@ -121,9 +145,7 @@ check_module_service() {
         if [ "$use_module_on_wifi" = "false" ]; then
           log_msg "Policy: Disable service when on WiFi"
           if [ "$current_state" != "disabled" ]; then
-            "${scripts_dir}/box.iptables" disable
-            "${scripts_dir}/box.service" stop
-            log_msg "Action: Service stopped"
+            stop_network_service
           else
             log_msg "State: Service already stopped, no action needed"
           fi
@@ -135,18 +157,14 @@ check_module_service() {
                 if is_allowed_wifi "$ssid" "${ssid_list}"; then
                   log_msg "Result: ${ssid} is in blacklist"
                   if [ "$current_state" != "disabled" ]; then
-                    "${scripts_dir}/box.iptables" disable
-                    "${scripts_dir}/box.service" stop
-                    log_msg "Action: Service stopped"
+                    stop_network_service
                   else
                     log_msg "State: Service already stopped, no action needed"
                   fi
                 else
                   log_msg "Result: ${ssid} not in blacklist"
                   if [ "$current_state" != "enabled" ]; then
-                    "${scripts_dir}/box.service" start
-                    "${scripts_dir}/box.iptables" enable
-                    log_msg "Action: Service started"
+                    start_network_service
                   else
                     log_msg "State: Service already running, no action needed"
                   fi
@@ -158,18 +176,14 @@ check_module_service() {
                 if is_allowed_wifi "$ssid" "${ssid_list}"; then
                   log_msg "Result: ${ssid} is in whitelist"
                   if [ "$current_state" != "enabled" ]; then
-                    "${scripts_dir}/box.service" start
-                    "${scripts_dir}/box.iptables" enable
-                    log_msg "Action: Service started"
+                    start_network_service
                   else
                     log_msg "State: Service already running, no action needed"
                   fi
                 else
                   log_msg "Result: ${ssid} not in whitelist"
                   if [ "$current_state" != "disabled" ]; then
-                    "${scripts_dir}/box.iptables" disable
-                    "${scripts_dir}/box.service" stop
-                    log_msg "Action: Service stopped"
+                    stop_network_service
                   else
                     log_msg "State: Service already stopped, no action needed"
                   fi
@@ -179,9 +193,7 @@ check_module_service() {
               *)
                 log_msg "Warning: Unknown WiFi list mode, using default start logic"
                 if [ "$current_state" != "enabled" ]; then
-                  "${scripts_dir}/box.service" start
-                  "${scripts_dir}/box.iptables" enable
-                  log_msg "Action: Service started"
+                  start_network_service
                 else
                   log_msg "State: Service already running, no action needed"
                 fi
@@ -190,9 +202,7 @@ check_module_service() {
           else
             log_msg "Policy: Default behavior is to start service on WiFi"
             if [ "$current_state" != "enabled" ]; then
-              "${scripts_dir}/box.service" start
-              "${scripts_dir}/box.iptables" enable
-              log_msg "Action: Service started"
+              start_network_service
             else
               log_msg "State: Service already running, no action needed"
             fi
@@ -206,20 +216,36 @@ check_module_service() {
     elif [ "$wifi_status" = "not_wifi" ]; then
       log_msg "--- Network state change: WiFi disconnected ---"
       if [ "$use_module_on_wifi_disconnect" = "true" ]; then
-        log_msg "Policy: Start service when WiFi disconnected"
-        if [ "$current_state" != "enabled" ]; then
-          "${scripts_dir}/box.service" start
-          "${scripts_dir}/box.iptables" enable
-          log_msg "Action: Service started"
+        if [ "$use_module_on_ctwap_only" = "true" ]; then
+          apn=$(get_mobile_apn)
+          apn_lower=$(printf '%s' "$apn" | tr 'A-Z' 'a-z')
+          if [ "$apn_lower" = "ctwap" ]; then
+            log_msg "Policy: Mobile APN (${apn}) is ctwap, starting service"
+            if [ "$current_state" != "enabled" ]; then
+              start_network_service
+            else
+              log_msg "State: Service already running, no action needed"
+            fi
+          else
+            log_msg "Policy: Mobile APN (${apn:-none}) is not ctwap, stopping service"
+            if [ "$current_state" != "disabled" ]; then
+              stop_network_service
+            else
+              log_msg "State: Service already stopped, no action needed"
+            fi
+          fi
         else
-          log_msg "State: Service already running, no action needed"
+          log_msg "Policy: Start service when WiFi disconnected"
+          if [ "$current_state" != "enabled" ]; then
+            start_network_service
+          else
+            log_msg "State: Service already running, no action needed"
+          fi
         fi
       else
         log_msg "Policy: Disable service when WiFi disconnected"
         if [ "$current_state" != "disabled" ]; then
-          "${scripts_dir}/box.iptables" disable
-          "${scripts_dir}/box.service" stop
-          log_msg "Action: Service stopped"
+          stop_network_service
         else
           log_msg "State: Service already stopped, no action needed"
         fi

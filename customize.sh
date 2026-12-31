@@ -39,13 +39,58 @@ fi
 
 # Extract files and configure directories
 ui_print "— Installing Box for Magisk/KernelSU/APatch"
-unzip -o "$ZIPFILE" -x 'META-INF/*' -x 'webroot/*' -d "$MODPATH" >&2
+unzip -o "$ZIPFILE" -x 'META-INF/*' -x 'webroot/*' -d "$MODPATH" >&2 || abort "! Module extraction failed."
+[ -s "$MODPATH/box/tools/box-manager.dex" ] && [ -s "$MODPATH/box/scripts/box.network" ] ||
+  abort "! Missing Box configuration or network backend."
+if [ -f /data/adb/box/settings.ini ]; then
+  /system/bin/sh -n /data/adb/box/settings.ini || abort "! Existing settings.ini has a syntax error."
+fi
+pause_box_for_upgrade() {
+  local old_api="$1/scripts/box.api" dex="$2" marker="$1/run/manager-suspended.json" result
+  [ ! -e "$marker" ] ||
+    abort "! Box 仍处于上一次升级的暂停状态，未改动配置。请先完成或解除上一次暂停，再重试。"
+  if result=$(timeout 55 "$old_api" quiesce 2>/dev/null); then
+    return 0
+  fi
+  # Only the old daemon can still be waiting on a finished worker. The
+  # installer helper verifies ownership, terminal state and write locks.
+  case "$result" in
+    *'"code":"BUSY"'*)
+      if [ -f "$marker" ] && ! grep -q '"protocol"' "$marker" &&
+        CLASSPATH="$dex" BOX_ROOT="$1" timeout 5 /system/bin/app_process /system/bin BoxUpgrade >/dev/null 2>&1 &&
+        timeout 5 "$old_api" quiesce >/dev/null 2>&1; then
+        return 0
+      fi
+      ;;
+  esac
+  if grep -Eq '"reason"[[:space:]]*:[[:space:]]*"module-upgrade"' "$marker" 2>/dev/null &&
+    ! grep -q '"protocol"' "$marker"; then
+    # Modern quiesce owns its marker and undoes its own failed pause.
+    timeout 5 "$old_api" resume >/dev/null 2>&1 ||
+      ui_print "! 未能解除本次安装的暂停状态，请重启后再试。"
+  fi
+  abort "! 旧版 Box 后台未能退出，配置未迁移。请重启后先不要提交订阅任务，再重试覆盖安装。"
+}
+
+if [ -f /data/adb/box/tools/box-manager.dex ]; then
+  pause_box_for_upgrade /data/adb/box "$MODPATH/box/tools/box-manager.dex"
+fi
 if [ -d "/data/adb/box" ]; then
+  if ! temp_bak=$(mktemp -d "/data/adb/box_backup.XXXXXXXXXX"); then
+    if [ -f /data/adb/box/tools/box-manager.dex ]; then
+      timeout 5 /data/adb/box/scripts/box.api resume >/dev/null 2>&1 ||
+        ui_print "! 未能解除本次安装的暂停状态，请重启后再试。"
+    fi
+    abort "! 无法创建升级备份目录，配置未迁移。"
+  fi
   ui_print "— Backup existing box data"
-  temp_bak=$(mktemp -d "/data/adb/box/box.XXXXXXXXXX")
   temp_dir="${temp_bak}"
-  mv /data/adb/box/* "${temp_dir}/"
-  mv "$MODPATH/box/"* /data/adb/box/
+  mv /data/adb/box/* "${temp_dir}/" || abort "! Cannot back up Box. Check ${temp_dir}"
+  # Keep incoming UI and network requests out until all files are restored.
+  mkdir -p /data/adb/box/run || abort "! Cannot create Box runtime directory."
+  echo '{"reason":"module-upgrade"}' > /data/adb/box/run/manager-suspended.json ||
+    abort "! Cannot suspend Box for migration."
+  mv "$MODPATH/box/"* /data/adb/box/ || abort "! Cannot deploy Box. Backup: ${temp_dir}"
   backup_box="true"
 else
   mv "$MODPATH/box" /data/adb/
@@ -75,174 +120,30 @@ set_perm $MODPATH/system/bin/sbfr 0 0 0755
 
 chmod ugo+x ${service_dir}/box_service.sh $MODPATH/uninstall.sh /data/adb/box/scripts/*
 
-apply_mirror() {
-  ui_print "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-  ui_print "— Do you want to use the 'ghfast.top' ?"
-  ui_print "     ↳  mirror to speed up downloads"
-  ui_print "— [ Vol UP(+): Yes ]"
-  ui_print "— [ Vol DOWN(-): No ]"
-  START_TIME=$(date +%s)
-  while true ; do
-    NOW_TIME=$(date +%s)
-    timeout 1 getevent -lc 1 2>&1 | grep KEY_VOLUME > "$TMPDIR/events"
-    if [ $(( NOW_TIME - START_TIME )) -gt 9 ]; then
-      ui_print "— No input detected after 10 seconds..."
-      ui_print "— ghfast acceleration enabled."
-      sed -i 's/use_ghproxy=.*/use_ghproxy="true"/' /data/adb/box/scripts/box.tool
-      break
-    elif $(cat $TMPDIR/events | grep -q KEY_VOLUMEUP); then
-      ui_print "— ghfast acceleration enabled."
-      sed -i 's/use_ghproxy=.*/use_ghproxy="true"/' /data/adb/box/scripts/box.tool
-      break
-    elif $(cat $TMPDIR/events | grep -q KEY_VOLUMEDOWN); then
-      ui_print "— ghfast acceleration disabled."
-      sed -i 's/use_ghproxy=.*/use_ghproxy="false"/' /data/adb/box/scripts/box.tool
-      break
-    fi
-  done
-}
-
-apply_mirror
-timeout 1 getevent -cl >/dev/null
-
-find_bin() {
-  bin_dir="$temp_bak"
-
-  check_bin() {
-    local name="$1"
-    local path="$bin_dir/bin/$name"
-    if [ -e "$path" ]; then
-        ui_print "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-        ui_print "— $name → ⭕ FOUND"
-    else
-        ui_print "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-        ui_print "— $name → ❌ NOT FOUND"
-    fi
-  }
-
-  handle_download() {
-    local bin="$1"
-    local action=""
-    case "$bin" in
-      yq) action="upyq" ;;
-      curl) action="upcurl" ;;
-      *) action="all $bin" ;;
-    esac
-
-  START_TIME=$(date +%s)
-  while true; do
-    NOW_TIME=$(date +%s)
-    timeout 1 getevent -lc 1 2>&1 | grep KEY_VOLUME > "$TMPDIR/events"
-    
-    if [ $(( NOW_TIME - START_TIME )) -gt 9 ]; then
-      ui_print "— No input detected after 10 seconds..."
-      if [ "$bin" = "clash" ]; then
-        ui_print "— Download enabled for clash."
-        /data/adb/box/scripts/box.tool $action
-      else
-        ui_print "— Download disabled for $bin."
-      fi
-      break
-    elif grep -q KEY_VOLUMEUP "$TMPDIR/events"; then
-      ui_print "— Download enabled."
-      /data/adb/box/scripts/box.tool $action
-      break
-    elif grep -q KEY_VOLUMEDOWN "$TMPDIR/events"; then
-      ui_print "— Download disabled."
-      break
-    fi
-    done
-  }
-
-  # List of binaries to check
-  for bin in yq curl sing-box v2fly xray hysteria; do
-    timeout 1 getevent -cl >/dev/null
-
-    check_bin "$bin"
-    ui_print "— Do you want to download or update it?"
-    ui_print "— [ Vol UP(+): Yes ]"
-    ui_print "— [ Vol DOWN(-): No ]"
-    handle_download "$bin"
-    sleep 1
-  done
-
-  # Special case for clash
-  if [ -e "$bin_dir/bin/xclash/mihomo" ]; then
-      ui_print "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-      ui_print "— mihomo → ⭕ FOUND"
-      ui_print "-- Do you want to download or update clash?"
-      ui_print "— [ Vol UP(+): Yes ]"
-      ui_print "— [ Vol DOWN(-): No ]"
-      handle_download "clash"
-  else
-      ui_print "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-      ui_print "— mihomo → ❌ NOT FOUND  "
-      ui_print "— Do you want to download or update mihomo?"
-      ui_print "— [ Vol UP(+): Yes ]"
-      ui_print "— [ Vol DOWN(-): No ]"
-      handle_download "clash"
+# Startup preferences survive upgrades even when the user skips other settings.
+if [ "${backup_box}" = "true" ]; then
+  if [ -f "${temp_dir}/settings.ini" ]; then
+    cp -p "${temp_dir}/settings.ini" /data/adb/box/settings.ini || abort "! Could not preserve existing settings."
   fi
-}
+  . /data/adb/box/scripts/box.policy
+  box_policy_migrate "${temp_dir}/settings.ini" "${temp_dir}/manual" /data/adb/box/settings.ini ||
+    abort "! Could not preserve startup preferences; installation stopped."
+  ui_print "— Startup preferences preserved (legacy manual mode migrated if present)."
+fi
 
-find_bin
-timeout 1 getevent -cl >/dev/null
-
-restore_ini() {
-  backup_ini="$temp_dir/settings.ini"
-  target_ini="/data/adb/box/settings.ini"
-  
-  # List of keys to restore (separate with spaces)
-  keys="network_mode bin_name ipv6 xclash_option renew update_subscription subscription_url_clash subscription_url_singbox name_clash_config clash_config name_provide_clash_config clash_provide_path enable_network_service_control use_module_on_wifi_disconnect use_module_on_wifi use_ssid_matching use_wifi_list_mode wifi_ssids_list inotify_log_enabled"
-  
-  for key in $keys; do
-      value=$(grep "^$key=" "$backup_ini")
-      if [ -n "$value" ]; then
-          # Escape special characters to make it safe for sed
-          esc_value=$(printf '%s\n' "$value" | sed -e 's/[&/\]/\\&/g')
-          
-          if grep -q "^$key=" "$target_ini"; then
-              # Replace old line
-              # sed -i "s|^$key=.*|$value|" "$target_ini"
-              sed -i "s|^$key=.*|$esc_value|" "$target_ini"
-          else
-              # Append at the end of the file
-              echo "$value" >> "$target_ini"
-          fi
-          ui_print "— Restored: $key"
-      else
-          ui_print "— Skipped: $key not found in backup"
-      fi
-  done
-}
-
-apply_ini() {
-  ui_print "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-  ui_print "— Would you like to restore settings.ini?"
-  ui_print "— [ Vol UP(+): Yes ]"
-  ui_print "— [ Vol DOWN(-): No ]"
-  START_TIME=$(date +%s)
-  while true ; do
-    NOW_TIME=$(date +%s)
-    timeout 1 getevent -lc 1 2>&1 | grep KEY_VOLUME > "$TMPDIR/events"
-    if [ $(( NOW_TIME - START_TIME )) -gt 9 ]; then
-      ui_print "— Skipped restoring settings.ini"
-      break
-    elif $(cat $TMPDIR/events | grep -q KEY_VOLUMEUP); then
-      restore_ini
-      break
-    elif $(cat $TMPDIR/events | grep -q KEY_VOLUMEDOWN); then
-      ui_print "— Skipped restoring settings.ini"
-      break
-    fi
-  done
-}
-
-apply_ini
-timeout 1 getevent -cl >/dev/null
+# The module ZIP is installed offline. Keep installed binaries on upgrade;
+# install or update cores and optional tools explicitly after the module loads.
+ui_print "— Existing cores will be kept. No downloads during installation."
 
 # Restore backup configurations if present
 if [ "${backup_box}" = "true" ]; then
   ui_print "— Restoring configurations..."
+  for state_file in subscriptions.json profiles.json ctwap-dns.conf; do
+    [ -f "${temp_dir}/${state_file}" ] && cp -p "${temp_dir}/${state_file}" "/data/adb/box/${state_file}"
+  done
+  for state_dir in subscriptions profiles backup; do
+    [ -d "${temp_dir}/${state_dir}" ] && cp -rp "${temp_dir}/${state_dir}" /data/adb/box/
+  done
   ui_print "     ↳  xray"
   ui_print "     ↳  hysteria"
   ui_print "     ↳  clash"
@@ -250,7 +151,10 @@ if [ "${backup_box}" = "true" ]; then
   ui_print "     ↳  v2fly"
   restore_config() {
     config_dir="$1"
-    [ -d "${temp_dir}/${config_dir}" ] && cp -rf "${temp_dir}/${config_dir}/"* "/data/adb/box/${config_dir}/"
+    # Include the active .box-runtime.yaml until the next validated startup.
+    [ ! -d "${temp_dir}/${config_dir}" ] ||
+      cp -rp "${temp_dir}/${config_dir}/." "/data/adb/box/${config_dir}/" ||
+      abort "! Cannot restore ${config_dir}. Backup: ${temp_dir}"
   }
   for dir in clash xray v2fly sing-box hysteria; do
     restore_config "$dir"
@@ -260,7 +164,8 @@ if [ "${backup_box}" = "true" ]; then
     kernel_name="$1"
     if [ ! -f "/data/adb/box/bin/$kernel_name" ] && [ -f "${temp_dir}/bin/${kernel_name}" ]; then
       ui_print "— Restoring kernel ${kernel_name}..."
-      cp -rf "${temp_dir}/bin/${kernel_name}" "/data/adb/box/bin/${kernel_name}"
+      cp -p "${temp_dir}/bin/${kernel_name}" "/data/adb/box/bin/${kernel_name}" ||
+        abort "! Cannot restore ${kernel_name}. Backup: ${temp_dir}"
     fi
   }
 
@@ -281,6 +186,7 @@ if [ "${backup_box}" = "true" ]; then
   cp -rf "${temp_dir}/ap.list.cfg" "/data/adb/box/ap.list.cfg"
   cp -rf "${temp_dir}/crontab.cfg" "/data/adb/box/crontab.cfg"
   cp -rf "${temp_dir}/package.list.cfg" "/data/adb/box/package.list.cfg"
+  [ ! -f "${temp_dir}/gid.list.cfg" ] || cp -p "${temp_dir}/gid.list.cfg" /data/adb/box/gid.list.cfg
 fi
 
 # create_resolv() {
@@ -311,6 +217,15 @@ else
   sed -i "s/name=.*/name=Box for Magisk/g" $MODPATH/module.prop
 fi
 unzip -o "$ZIPFILE" 'webroot/*' -d "$MODPATH" >&2
+/data/adb/box/scripts/box.tool webroot >/dev/null 2>&1
+if [ "${backup_box}" = true ]; then
+  /data/adb/box/scripts/box.api resume >/dev/null 2>&1 ||
+    abort "! Cannot resume Box after migration. Backup: ${temp_dir}"
+  if box_policy_module_enabled; then
+    /data/adb/box/scripts/box.api daemon-start >/dev/null 2>&1 ||
+      ui_print "! Box Daemon did not start. Reboot to retry."
+  fi
+fi
 
 # Clean up temporary files
 ui_print "— Cleaning up leftover files"
@@ -324,4 +239,5 @@ ui_print "     ↳  You can now run: su -c /dev/sbfr"
 ui_print ""
 # Complete installation
 ui_print "— Installation complete. Please reboot your device."
+ui_print "— If no core is installed, open the Box overview or run: su -c 'sbfr t upkernel'"
 ui_print "— Report issues to t.me.taamarin"

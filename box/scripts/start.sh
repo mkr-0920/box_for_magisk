@@ -1,100 +1,58 @@
 #!/system/bin/sh
-# Validate settings.ini
-if ! /system/bin/sh -n /data/adb/box/settings.ini 2>"/data/adb/box/run/settings_err.log"; then
-  echo "Err: settings.ini contains a syntax error" | tee -a "/data/adb/box/run/settings_err.log"
-  exit 1
-fi
 
 scripts_dir="${0%/*}"
 file_settings="/data/adb/box/settings.ini"
 moddir="/data/adb/modules/box_for_root"
+mkdir -p /data/adb/box/run/ || exit 1
+. "${scripts_dir}/box.policy" || exit 1
 
-# busybox Magisk/KSU/Apatch
 busybox="/data/adb/magisk/busybox"
 [ -f "/data/adb/ksu/bin/busybox" ] && busybox="/data/adb/ksu/bin/busybox"
 [ -f "/data/adb/ap/bin/busybox" ] && busybox="/data/adb/ap/bin/busybox"
 
-wait_for_data_ready() {
-  while [ ! -f "/data/system/packages.xml" ] ; do
-    sleep 1
-  done
-}
-
-refresh_box() {
-  if [ -f "/data/adb/box/run/box.pid" ]; then
-    "${scripts_dir}/box.service" stop >> "/dev/null" 2>&1
-    "${scripts_dir}/box.iptables" disable >> "/dev/null" 2>&1
+start_network_watchers() {
+  if [ -e /data/misc/net/rt_tables ]; then
+    "$busybox" inotifyd "${scripts_dir}/ctr.inotify" /data/misc/net/rt_tables >/dev/null 2>&1 &
+  fi
+  if [ -d /data/misc/net ]; then
+    "$busybox" inotifyd "${scripts_dir}/net.inotify" /data/misc/net >/dev/null 2>&1 &
   fi
 }
 
-start_service() {
-  if [ ! -f "${moddir}/disable" ]; then
-    "${scripts_dir}/box.service" start >> "/dev/null" 2>&1
+# Listeners remain available for subsequent manual starts even when autostart is off.
+boot_start() {
+  local value
+  if ! box_policy_module_enabled "$moddir"; then
+    echo "Module disabled or pending removal; boot startup skipped"
+    return 0
   fi
-}
-
-enable_iptables() {
-  PIDS=("clash" "xray" "sing-box" "v2fly")
-  PID=""
-  i=0
-  while [ -z "$PID" ] && [ "$i" -lt "${#PIDS[@]}" ]; do
-    PID=$($busybox pidof "${PIDS[$i]}")
-    i=$((i+1))
-  done
-
-  if [ -n "$PID" ]; then
-    "${scripts_dir}/box.iptables" enable >> "/dev/null" 2>&1
+  # auto_start controls the proxy, never the control plane or its scheduler.
+  "$scripts_dir/box.api" daemon-start || return 1
+  # Recover an interrupted start even when the user has disabled autostart.
+  if [ -f /data/adb/box/run/preparing.json ] && ! box_policy_running; then
+    "$scripts_dir/box.tool" service stop || return 1
   fi
-}
-
-net_inotifyd() {
-  net_dir="/data/misc/net"
-  ctr_dir="/data/misc/net/rt_tables"
-
-  # Start inotifyd to watch for network-related changes.
-  # - The /proc filesystem cannot be monitored with inotify.
-  # - Polling in a loop is inefficient, so inotify is used instead.
-  # - Here we monitor /data/misc/net and /data/misc/net/rt_tables
-  #   because they reflect changes in routing tables and interfaces.
-
-  # Wait until at least one of the target files/directories exists
-  while [ ! -f "$ctr_dir" ] && [ ! -f "$net_dir" ]; do
-      sleep 3
-  done
-
-  # Launch inotifyd handlers in the background
-  inotifyd "${scripts_dir}/ctr.inotify" "$ctr_dir" >/dev/null 2>&1 &
-  inotifyd "${scripts_dir}/net.inotify" "$net_dir" >/dev/null 2>&1 &
-}
-
-start_inotifyd() {
-  PIDs=($($busybox pidof inotifyd))
-  for PID in "${PIDs[@]}"; do
-    if grep -q -e "box.inotify" -e "net.inotify" "/proc/$PID/cmdline"; then
-      kill -9 "$PID"
-    fi
-    # if grep -q "box.inotify" "/proc/$PID/cmdline"; then
-      # kill -9 "$PID"
-    # fi
-  done
-  inotifyd "${scripts_dir}/box.inotify" "${moddir}" > "/dev/null" 2>&1 &
-  net_inotifyd
-}
-
-mkdir -p /data/adb/box/run/
-if [ -f "/data/adb/box/manual" ]; then
-  if [ -f "/data/adb/box/run/box.pid" ]; then
-      rm -rf /data/adb/box/run/box.pid
+  value=$(box_policy_get auto_start) || return 1
+  if [ "$value" != true ]; then
+    echo "auto_start=false; boot startup skipped"
+    return 0
   fi
-  net_inotifyd
-  exit 1
-fi
+  /system/bin/sh -n "$file_settings" 2>/data/adb/box/run/settings_err.log || return 1
+  while [ ! -f /data/system/packages.xml ]; do sleep 1; done
+  box_policy_can_start "$moddir" || { echo "Startup preference changed; boot startup skipped"; return 0; }
+  if box_policy_running; then
+    echo "Service already running; boot startup skipped"
+    return 0
+  fi
+  "$scripts_dir/box.tool" service start
+}
 
-if [ -f "$file_settings" ] && [ -r "$file_settings" ] && [ -s "$file_settings" ]; then
-  wait_for_data_ready
-  refresh_box
-  start_service
-  enable_iptables
-fi
-
-start_inotifyd
+box_policy_detach_launcher || exit 1
+box_policy_stop_watchers "$busybox" "$scripts_dir"
+"$busybox" inotifyd "${scripts_dir}/box.inotify" "${moddir}" >/dev/null 2>&1 &
+# Observe disable/removal during startup, but don't race a second start
+# from a network event while the boot request is still being processed.
+boot_start
+boot_result=$?
+start_network_watchers
+exit "$boot_result"

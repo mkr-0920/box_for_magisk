@@ -1,12 +1,62 @@
 #!/system/bin/sh
+scripts_dir="${0%/*}"
+# Preference operations must work without loading the executable settings file.
+. "${scripts_dir}/box.policy" || exit 1
+
+# One request covers both the core and its forwarding rules. The low-level
+# box.service / box.iptables scripts remain the daemon's executors.
+request_service() {
+  local payload
+  case "$1" in
+    start)   payload=eyJhY3Rpb24iOiJzdGFydCJ9 ;;
+    stop)    payload=eyJhY3Rpb24iOiJzdG9wIn0= ;;
+    restart) payload=eyJhY3Rpb24iOiJyZXN0YXJ0In0= ;;
+    *) echo "Usage: box.tool service start|stop|restart" >&2; return 1 ;;
+  esac
+  "${scripts_dir}/box.api" service "$payload"
+}
+
+case "$1" in
+  autostart)
+    box_policy_autostart "$2"
+    exit $?
+    ;;
+  service-state)
+    box_policy_service_state
+    exit $?
+    ;;
+  service)
+    request_service "$2"
+    exit $?
+    ;;
+esac
+if [ -f /data/adb/box/tools/box-manager.dex ]; then
+  case "$1" in
+    subs)
+      "${scripts_dir}/box.api" update
+      exit $?
+      ;;
+    geosub)
+      "${scripts_dir}/box.api" update || exit 1
+      "${scripts_dir}/box.api" maintenance eyJhY3Rpb24iOiJnZW94In0=
+      exit $?
+      ;;
+  esac
+fi
 # Validate settings.ini
 if ! /system/bin/sh -n /data/adb/box/settings.ini 2>"/data/adb/box/run/settings_err.log"; then
   echo "Err: settings.ini contains a syntax error" | tee -a "/data/adb/box/run/settings_err.log"
   exit 1
 fi
 
-scripts_dir="${0%/*}"
 source /data/adb/box/settings.ini
+mihomo=false
+if [ "$bin_name" = clash ] && [ "${xclash_option:-mihomo}" = mihomo ]; then
+  mihomo=true
+fi
+
+# A manual Geo update is independent of its scheduled-update preference.
+[ "$1" = geox ] && update_geo=true
 
 # user agent
 user_agent="box_for_root"
@@ -17,9 +67,9 @@ use_ghproxy="false"
 mihomo_stable="enable"
 singbox_stable="enable"
 
-rev1="busybox wget --no-check-certificate -qO-"
+rev1="busybox wget -qO-"
 if which curl >/dev/null; then
-  rev1="curl --progress-bar --insecure -sL"
+  rev1="curl -fsSL"
 fi
 
 # Updating files from URLs
@@ -38,8 +88,7 @@ upfile() {
   if which curl >/dev/null; then
     # curl="$(which curl || echo /data/adb/box/bin/curl)"
     request="curl --progress-bar"
-    request+=" -L"
-    request+=" --insecure"
+    request+=" -fL"
     request+=" --user-agent ${user_agent}"
     request+=" --connect-timeout 30 --max-time 180"
     request+=" -o ${file}"
@@ -47,7 +96,6 @@ upfile() {
     echo "${yellow}${request}${normal}"
   else
     request="busybox wget"
-    request+=" --no-check-certificate"
     request+=" --user-agent ${user_agent}"
     request+=" -O ${file}"
     request+=" ${update_url}"
@@ -66,21 +114,16 @@ upfile() {
 
 # Restart the binary, after stopping and running again
 restart_box() {
-  "${scripts_dir}/box.service" restart
-  # PIDS=("clash" "xray" "sing-box" "v2fly" "hysteria")
-  PIDS=(${bin_name})
-  PID=""
-  i=0
-  while [ -z "$PID" ] && [ "$i" -lt "${#PIDS[@]}" ]; do
-    PID=$(busybox pidof "${PIDS[$i]}")
-    i=$((i+1))
-  done
-
-  if [ -n "$PID" ]; then
+  if [ -f "${box_dir}/tools/box-manager.dex" ]; then
+    request_service restart || return 1
+  else
+    "${scripts_dir}/box.service" restart || return 1
+  fi
+  if box_policy_running; then
     log Debug "${bin_name} Restart complete [$(date +"%F %R")]"
   else
     log Error "Failed to restart ${bin_name}."
-    ${scripts_dir}/box.iptables disable >/dev/null 2>&1
+    return 1
   fi
 }
 
@@ -99,6 +142,11 @@ check() {
       fi
       ;;
     clash)
+      if [ "$mihomo" = true ]; then
+        # Same read-only configuration check as the WebUI.
+        "${scripts_dir}/box.api" service eyJhY3Rpb24iOiJjaGVjayJ9
+        return $?
+      fi
       if ${bin_path} -t -d "${box_dir}/clash" -f "${clash_config}" 2>/dev/null; then
         log Info "${clash_config} passed"
       else
@@ -136,6 +184,10 @@ check() {
 
 # reload base config
 reload() {
+  if [ "$mihomo" = true ]; then
+    "${scripts_dir}/box.api" reload
+    return $?
+  fi
   curl_command="curl"
 
   # Pastikan curl tersedia
@@ -155,13 +207,9 @@ reload() {
 
   case "${bin_name}" in
     clash|sing-box)
-      if [ "${bin_name}" = "clash" ] && [ "${xclash_option}" = "mihomo" ]; then
-        endpoint="http://${ip_port}/configs?force=true"
-      else
-        endpoint="http://${ip_port}/configs"
-      fi
+      endpoint="http://${ip_port}/configs"
 
-      if ${curl_command} -sS -X PUT \
+      if ${curl_command} -fsS -X PUT \
         -H "Authorization: Bearer ${secret}" \
         "${endpoint}" \
         -d '{"path": "", "payload": ""}'; then
@@ -172,19 +220,11 @@ reload() {
       fi
       ;;
     xray|v2fly|hysteria)
-      if [ -f "${box_pid}" ]; then
-        pid="$(<"${box_pid}")"
-        if kill -0 "$pid" 2>/dev/null; then
-          log Info "Restarting ${bin_name} (PID: $pid)"
-          restart_box
-        else
-          log Error "${bin_name} process not running!"
-          return 1
-        fi
-      else
-        log Error "PID file for ${bin_name} not found!"
+      if ! box_policy_running; then
+        log Error "${bin_name} process not running!"
         return 1
       fi
+      restart_box
       ;;
     *)
       log Warning "${bin_name} does not support API reload."
@@ -314,8 +354,14 @@ upyq() {
 # Check and update geoip and geosite
 upgeox() {
   # su -c /data/adb/box/scripts/box.tool geox
-  geodata_mode=$(busybox awk '!/^ *#/ && /geodata-mode:*./{print $2}' "${clash_config}")
-  [ -z "${geodata_mode}" ] && geodata_mode=false
+  if [ "${bin_name}" = clash ]; then
+    local geo_config="${clash_config}"
+    if [ "$mihomo" = true ] && box_policy_running; then
+      geo_config="${box_dir}/clash/.box-runtime.yaml"
+    fi
+    geodata_mode=$(busybox awk '/^geodata-mode:/ {print $2; exit}' "$geo_config")
+    [ -z "$geodata_mode" ] && geodata_mode=false
+  fi
 
   case "${bin_name}" in
     clash)
@@ -375,6 +421,9 @@ upgeox() {
 
 # Check and update subscription
 upsubs() {
+  # The manager owns subscriptions; "all" during installation must not
+  # overwrite an existing user profile or launch the legacy updater.
+  [ ! -f "${box_dir}/tools/box-manager.dex" ] || return 0
   yq="yq"
   if ! command -v yq &>/dev/null; then
     if [ ! -e "${box_dir}/bin/yq" ]; then
@@ -459,9 +508,8 @@ upsubs() {
                 fi
 
               else
-                if [ -f "${box_pid}" ]; then
-                  kill -0 "$(<"${box_pid}" 2>/dev/null)" && \
-                  $scripts_dir/box.service restart 2>/dev/null
+                if box_policy_running; then
+                  restart_box || return 1
                 fi
                 log Info "${bin_name} subscription update completed → $(date)"
                 exit 1
@@ -491,9 +539,8 @@ upsubs() {
           log Debug "Downloading ${update_file_name}"
           if upfile "${update_file_name}" "${subscription_url_singbox}"; then
             log Info "${update_file_name} saved"
-            if [ -f "${box_pid}" ]; then
-              kill -0 "$(<"${box_pid}" 2>/dev/null)" && \
-              $scripts_dir/box.service restart 2>/dev/null
+            if box_policy_running; then
+              restart_box || return 1
             fi
             log Info "${bin_name} subscription update completed → $(date)"
             exit 1
@@ -728,6 +775,7 @@ upkernel() {
 
 # Check and update kernel
 xkernel() {
+  local installed="${bin_dir}/${bin_name}"
   case "${bin_name}" in
     "clash")
       gunzip_command="gunzip"
@@ -738,32 +786,15 @@ xkernel() {
         log Info "Using system gunzip"
       fi
 
-      mkdir -p "${bin_dir}/xclash" && \
-      log Info "Creating directory: ${bin_dir}/xclash"
-
+      installed="${bin_dir}/xclash/${xclash_option}"
+      mkdir -p "${bin_dir}/xclash" || return 1
       log Info "Extracting kernel: ${box_dir}/${file_kernel}.gz"
-      if ${gunzip_command} "${box_dir}/${file_kernel}.gz" >/dev/null; then
-        log Info "Extraction successful: ${box_dir}/${file_kernel}"
-      
-        log Info "Moving kernel to ${bin_dir}/xclash/${xclash_option}"
-        if mv "${box_dir}/${file_kernel}" "${bin_dir}/xclash/${xclash_option}"; then
-          log Info "Kernel moved successfully."
-      
-          log Info "Creating symlink: ${bin_dir}/${bin_name} -> ${bin_dir}/xclash/${xclash_option}"
-          ln -sf "${bin_dir}/xclash/${xclash_option}" "${bin_dir}/${bin_name}"
-      
-          if [ -f "${box_pid}" ]; then
-            log Info "Restarting ${bin_name} service..."
-            restart_box
-          else
-            log Debug "${bin_name} does not need to be restarted."
-          fi
-        else
-          log Error "Failed to move the extracted kernel."
-        fi
-      else
+      if ! ${gunzip_command} "${box_dir}/${file_kernel}.gz" >/dev/null; then
         log Error "Failed to extract kernel: ${box_dir}/${file_kernel}.gz"
+        return 1
       fi
+      mv "${box_dir}/${file_kernel}" "$installed" || return 1
+      ln -sf "$installed" "${bin_dir}/${bin_name}" || return 1
       ;;
     "sing-box")
       tar_command="tar"
@@ -780,23 +811,10 @@ xkernel() {
       
         src_dir="${bin_dir}/sing-box-${latest_version#v}-${platform}-${arch}"
         log Info "Moving binary from ${src_dir}/sing-box to ${bin_dir}/${bin_name}"
-        if mv "${src_dir}/sing-box" "${bin_dir}/${bin_name}"; then
-          log Info "Kernel binary moved successfully."
-      
-          if [ -f "${box_pid}" ]; then
-            log Info "Removing cache.db for clean restart..."
-            rm -rf /data/adb/box/sing-box/cache.db
-      
-            log Info "Restarting ${bin_name}..."
-            restart_box
-          else
-            log Debug "${bin_name} does not need to be restarted."
-          fi
-        else
-          log Error "Failed to move binary from ${src_dir}."
-        fi
+        mv "${src_dir}/sing-box" "$installed" || return 1
       else
         log Error "Failed to extract ${box_dir}/${file_kernel}.tar.gz."
+        return 1
       fi
       
       if [ -d "${bin_dir}/sing-box-${latest_version#v}-${platform}-${arch}" ]; then
@@ -827,31 +845,17 @@ xkernel() {
         log Info "Extraction successful."
       
         log Info "Moving ${bin} binary to ${bin_dir}/${bin_name}"
-        if mv "${bin_dir}/update/${bin}" "${bin_dir}/${bin_name}"; then
-          log Info "Kernel binary moved successfully."
-      
-          if [ -f "${box_pid}" ]; then
-            log Info "Restarting ${bin_name}..."
-            restart_box
-          else
-            log Debug "${bin_name} does not need to be restarted."
-          fi
-        else
-          log Error "Failed to move the kernel binary from ${bin_dir}/update/${bin}."
-        fi
+        mv "${bin_dir}/update/${bin}" "$installed" || return 1
       else
         log Error "Failed to extract ${box_dir}/${file_kernel}.zip."
+        return 1
       fi
       
       log Info "Cleaning up temporary directory: ${bin_dir}/update"
       rm -rf "${bin_dir}/update"
       ;;
     "hysteria")
-      if [ -f "${box_pid}" ]; then
-        restart_box
-      else
-        log Debug "${bin_name} does not need to be restarted."
-      fi
+      # Downloaded directly to the target path by upkernel.
       ;;
     *)
       log Error "<${bin_name}> unknown binary."
@@ -859,9 +863,13 @@ xkernel() {
       ;;
   esac
 
+  chown "${box_user_group}" "$installed" || return 1
+  chmod 6755 "$installed" || return 1
   find "${box_dir}" -maxdepth 1 -type f -name "${file_kernel}.*" -delete >/dev/null
-  chown ${box_user_group} ${bin_path}
-  chmod 6755 ${bin_path}
+  if [ "${bin_path}" = "${bin_dir}/${bin_name}" ] && box_policy_running; then
+    log Info "Restarting ${bin_name}..."
+    restart_box || return 1
+  fi
 }
 
 # Check and update yacd
@@ -933,9 +941,9 @@ cgroup_blkio() {
     return 1
   fi
 
-  local PID=$(<"$pid_file" 2>/dev/null)
-  if [ -z "$PID" ] || ! kill -0 "$PID" >/dev/null; then
-    log Warning "Invalid or dead PID: $PID"
+  local PID
+  if ! PID=$(box_policy_pid "$pid_file"); then
+    log Warning "No running Box process for $pid_file"
     return 1
   fi
 
@@ -1001,9 +1009,8 @@ cgroup_memcg() {
   esac
 
   local PID
-  PID=$(<"$pid_file" 2>/dev/null)
-  if [ -z "$PID" ] || ! kill -0 "$PID" >/dev/null; then
-    log Warning "Invalid or dead PID: $PID"
+  if ! PID=$(box_policy_pid "$pid_file"); then
+    log Warning "No running Box process for $pid_file"
     return 1
   fi
 
@@ -1040,9 +1047,8 @@ cgroup_cpuset() {
   fi
 
   local PID
-  PID=$(<"${pid_file}" 2>/dev/null)
-  if [ -z "$PID" ] || ! kill -0 "$PID" >/dev/null; then
-    log Warning "PID $PID from ${pid_file} is not valid or not running"
+  if ! PID=$(box_policy_pid "$pid_file"); then
+    log Warning "No running Box process for $pid_file"
     return 1
   fi
 
@@ -1083,46 +1089,47 @@ cgroup_cpuset() {
   return 0
 }
 
-ip_port=$(if [ "${bin_name}" = "clash" ]; then busybox awk '/external-controller:/ {print $2}' "${clash_config}"; else find /data/adb/box/sing-box/ -type f -name 'config.json' -exec busybox awk -F'[:,]' '/external_controller/ {print $2":"$3}' {} \; | sed 's/^[ \t]*//;s/"//g'; fi;)
+ip_port=""
+if [ "$1" = webroot ] || [ "$mihomo" = false ]; then
+  if [ "$bin_name" = clash ]; then
+    dashboard_config="$clash_config"
+    if [ "$mihomo" = true ]; then
+      dashboard_config="${box_dir}/clash/.box-runtime.yaml"
+    fi
+    if [ -f "$dashboard_config" ]; then
+      ip_port=$(busybox awk '/^external-controller:/ {print $2; exit}' "$dashboard_config")
+    fi
+  elif [ "$bin_name" = sing-box ]; then
+    ip_port=$(find /data/adb/box/sing-box/ -type f -name 'config.json' -exec busybox awk -F'[:,]' '/external_controller/ {print $2":"$3}' {} \; | sed 's/^[ \t]*//;s/"//g')
+  fi
+fi
 secret=""
 
 webroot() {
-path_webroot="/data/adb/modules/box_for_root/webroot/index.html"
-touch -n > $path_webroot
-  if [[ "${bin_name}" = @(clash|sing-box) ]]; then
-    echo -e '
-  <!DOCTYPE html>
-  <script>
-      document.location = 'http://127.0.0.1:9090/ui/'
-  </script>
-  </html>
-  ' > $path_webroot
-    sed -i "s#document\.location =.*#document.location = 'http://$ip_port/ui/'#" $path_webroot
-  else
-   echo -e '
-  <!DOCTYPE html>
-  <html lang="en">
-  <head>
-      <meta charset="UTF-8">
-      <meta name="viewport" content="width=device-width, initial-scale=1.0">
-      <title>Unsupported Dashboard</title>
-      <style>
-          body {
-              font-family: Arial, sans-serif;
-              text-align: center;
-              padding: 50px;
-          }
-          h1 {
-              color: red;
-          }
-      </style>
-  </head>
-  <body>
-      <h1>Unsupported Dashboard</h1>
-      <p>Sorry, xray/v2ray does not support the necessary Dashboard features.</p>
-  </body>
-  </html>' > $path_webroot
+  # Keep the local control page; only refresh its core dashboard link.
+  local path_webroot="/data/adb/modules/box_for_root/webroot"
+  local dashboard_addr="${ip_port}" dashboard_url="" dashboard_tmp
+  [ -d "$path_webroot" ] || return 0
+  dashboard_addr=$(printf '%s\n' "$dashboard_addr" | tr -d "\"'" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+  case "$dashboard_addr" in
+    0.0.0.0:*) dashboard_addr="127.0.0.1${dashboard_addr#0.0.0.0}" ;;
+    '[::]':*) dashboard_addr="127.0.0.1${dashboard_addr#"[::]"}" ;;
+  esac
+  if [ "$bin_name" = clash ] || [ "$bin_name" = sing-box ]; then
+    if printf '%s\n' "$dashboard_addr" | grep -Eq '^[][a-zA-Z0-9.:-]+:[0-9]+$'; then
+      dashboard_url="http://${dashboard_addr}/ui/"
+    fi
   fi
+  dashboard_tmp=$(mktemp "$path_webroot/.dashboard.XXXXXX") || return 1
+  if [ -n "$dashboard_url" ]; then
+    printf '{"url":"%s"}\n' "$dashboard_url" > "$dashboard_tmp"
+  else
+    printf '{"url":null}\n' > "$dashboard_tmp"
+  fi
+  chmod 644 "$dashboard_tmp" && mv -f "$dashboard_tmp" "$path_webroot/dashboard.json" || {
+    rm -f "$dashboard_tmp"
+    return 1
+  }
 }
 
 bond0() {
@@ -1184,22 +1191,20 @@ case "$1" in
   bond0|bond1)
     $1
     ;;
-  geosub)
-    upgeox
-    upsubs
-    if [ -f "${box_pid}" ]; then
-      kill -0 "$(<"${box_pid}" 2>/dev/null)" && reload
+  geosub|geox|subs)
+    if [ "$1" != subs ] && [ "$update_geo" = true ]; then
+      upgeox || exit 1
     fi
-    ;;
-  geox|subs)
-    if [ "$1" = "geox" ]; then
-      upgeox
-    else
-      upsubs
-      [ "${bin_name}" != "clash" ] && exit 1
+    if [ "$1" != geox ] && [ "$update_subscription" = true ]; then
+      upsubs || exit 1
     fi
-    if [ -f "${box_pid}" ]; then
-      kill -0 "$(<"${box_pid}" 2>/dev/null)" && reload
+    if box_policy_running; then
+      if [ "$1" = geox ] && [ "$mihomo" = true ]; then
+        # A scheduled database refresh must not apply an edit or pending subscription.
+        "${scripts_dir}/box.api" geo-reload || exit 1
+      else
+        reload || exit 1
+      fi
     fi
     ;;
   upkernel)
@@ -1220,7 +1225,7 @@ case "$1" in
   all)
     update_geo="true"
     for bin_name in "$2"; do
-      upkernel
+      upkernel || exit 1
       upgeox
       upsubs
       upxui
@@ -1231,6 +1236,9 @@ case "$1" in
     echo
     echo "Commands:"
     echo "  check       - Check Configuration"
+    echo "  autostart {on|off|status|get} - Save or show automatic startup preference"
+    echo "  service-state - Show running/stopped state without loading settings"
+    echo "  service {start|stop|restart} - Control the core and forwarding via Box Daemon"
     echo "  memcg       - Apply memory cgroup limit to process"
     echo "  cpuset      - Apply CPU core affinity to process"
     echo "  blkio       - Apply I/O weight limit to process"

@@ -28,7 +28,9 @@
 ## Installation
 Download a release ZIP and install it from the Magisk, KernelSU, or APatch manager. Recovery installation is not supported. KernelSU versions below version code `10670` are not supported.
 
-The installer offers interactive options for download acceleration and proxy-core binaries. Connect to the internet if you want it to download binaries during installation. Reboot after installation. Existing data under `/data/adb/box` is backed up and restored during an update; the installer also offers to restore supported settings from the previous `settings.ini`.
+Installation does not download or upgrade proxy cores. Reboot, then open Box and follow the next action in Overview. If your manager does not support the module UI, run `su -c 'sbfr t upkernel'` to install the chosen core and edit its configuration before starting the proxy.
+
+Upgrades keep existing binaries, settings, subscriptions, profiles, filters and backups. Box pauses background tasks during migration.
 
 ## Apk Manager
 You can use the **BFR Manager** app (optional) to manage Box for Root on your device.
@@ -68,24 +70,54 @@ IPv6 support, network-state service control, and cgroup resource limits are disa
 - Network-state service control: `enable_network_service_control`, `use_module_on_wifi_disconnect`, `use_module_on_wifi`, and the SSID matching options.
 - Resource limits: `cgroup_memcg` / `memcg_limit`, `cgroup_cpuset` / `allow_cpu`, and `cgroup_blkio` / `weight`.
 - IPv6 support: `ipv6`.
-- Scheduled Geo and subscription updates: set `run_crontab` and the relevant update options to `true`, then set the `interva_update` schedule. Its default is `0 0,6,12,18 * * *` (four times daily). The `subs` command documents subscription updates for `clash` only.
+- Configure subscription and Geo updates in **Subscriptions → Schedule**. The initial schedule is imported from `settings.ini` and defaults to `0 0,6,12,18 * * *` (four times daily).
 
 ## Manage Service Start/Stop
-By default, BFR starts after boot. Enable or disable the module in the manager to start or stop its service. You can also use the installed `/dev/sbfr` command:
+When the module is enabled, Android starts the Box daemon at boot. The WebUI sends local commands to that process. Closing the manager does not cancel an accepted command. The daemon manages core startup, forwarding, network changes, scheduled updates and health checks. It does not open a TCP management port.
+
+Stopping the proxy leaves the daemon available for scheduled updates. Disabling the module stops both. If the daemon is offline, use the recovery button on Overview or run `su -c '/data/adb/box/scripts/box.api daemon-start'`. Recovery alone does not start the proxy.
+
+Use the WebUI or the installed `sbfr` command to control the proxy:
 
 ```bash
-su -c /dev/sbfr start
-su -c /dev/sbfr stop
-su -c /dev/sbfr help
+su -c 'sbfr start'
+su -c 'sbfr stop'
+su -c 'sbfr help'
 ```
 
-The equivalent direct commands are:
+The following low-level commands bypass the daemon's command queue. Reserve them for troubleshooting and run both steps:
 ```bash
 su -c /data/adb/box/scripts/box.service start && su -c /data/adb/box/scripts/box.iptables enable
 su -c /data/adb/box/scripts/box.iptables disable && su -c /data/adb/box/scripts/box.service stop
 ```
 
-To prevent automatic startup and manager-based service control, create `/data/adb/box/manual`. In manual mode, start and stop BFR using the commands above.
+Automatic startup is an explicit setting in `/data/adb/box/settings.ini`: `auto_start=true` (default) or `auto_start=false`. It controls boot and network-triggered starts, while manual starts remain available. Change it using:
+
+```bash
+su -c 'sbfr autostart off'
+su -c 'sbfr autostart on'
+su -c 'sbfr autostart status'
+```
+
+If `sbfr` is not on your PATH, use `/data/adb/box/scripts/box.tool autostart off|on|status`. Saving this preference does not start or stop the current service. Network stop policies, if enabled, still apply to manually started services.
+
+The independent `manager_service_control=true` setting allows enabling the module in the manager to start it immediately. Disabling or removing the module always stops its service. The module action button and start/stop commands work with either startup preference.
+
+SukiSU Ultra/KernelSU/APatch's module UI provides five settings-style pages: Overview, Subscriptions, Network, Tasks and Settings. It works while the proxy is stopped. Features include subscription CRUD, scheduled updates, durable task results, app/network filters, validated configuration profiles, core maintenance and rollback, backups and diagnostics. Magisk users can use the configuration file, command line and module action button.
+
+Mihomo accepts native YAML/JSON configurations or node feeds containing a `proxies` array; sing-box accepts complete native JSON configurations. Other cores do not expose subscription updates. The bundled Android backend needs Android 8 or later and includes a YAML parser for Mihomo.
+
+For pure Mihomo TUN, select **Mihomo / Clash → TUN** and restart the service. Edit `clash/config.yaml` (or your configured source file), not `clash/.box-runtime.yaml`. Box generates and validates the latter for both startup and hot reload. With the default empty blacklist, your own TUN filters are preserved.
+
+If traffic stops when you leave the manager, run `su -c '/data/adb/box/scripts/box.iptables check'` while it is in the background. This checks the core's freezer group, live interface, route and forwarding rules. If an older process is still in the manager's app group, restart the service after upgrading. Reloading a subscription does not move the running process.
+
+If this check returns `BOX_XTABLES_BUSY` (exit 75), the firewall lock prevented verification. Leave the proxy running and check again after the next health poll.
+
+The update scheduler is separate from the proxy. To switch to a downloaded subscription, use its cached configuration, then apply it from Overview. No new download is required. A successful update removes superseded cache files once no running, pending or saved configuration uses them. Identical downloads reuse the same file. Box does not keep automatic configuration history; export a backup or save a profile if you want to keep a version.
+
+Full configuration files and backups use chunked local requests to avoid shell argument-size limits. The WebUI keeps technical logs under **Settings → Logs & Diagnostics**. Review diagnostic exports before sharing; they can include device and network information. Backups explicitly contain subscription URLs. Old cron subscription settings migrate to the new scheduler without enabling previously disabled plans.
+
+Updates preserve startup preferences even when other settings are not restored. Old `/data/adb/box/manual` files are migrated to disabled startup and manager-start linkage. For script-only updates, the old file supplies defaults for missing keys; explicit new keys take precedence.
 
 ### Maintenance commands
 Run `box.tool help` to see all available commands:

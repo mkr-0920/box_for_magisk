@@ -1,0 +1,28 @@
+#!/system/bin/sh
+# Fixed operation + base64 JSON; input is never evaluated as shell code.
+export BOX_ROOT="${BOX_ROOT:-/data/adb/box}"
+export BOX_MODULE="${BOX_MODULE:-/data/adb/modules/box_for_root}"
+export CLASSPATH="$BOX_ROOT/tools/box-manager.dex"
+[ -f "$CLASSPATH" ] || { echo '{"ok":false,"error":{"code":"INSTALL","message":"模块管理后端未安装","summary":"Box 安装不完整，请重新安装模块。"}}'; exit 1; }
+case "$1" in
+  daemon-launch)
+    # Only the daemon bootstrap crosses out of the caller's app group.
+    # The client waits for a root-authenticated reply, not just a successful fork.
+    . "${0%/*}/box.policy" || exit 1
+    box_policy_detach_launcher || exit 1
+    umask 077
+    mkdir -p "$BOX_ROOT/run/daemon" || exit 1
+    nohup /system/bin/app_process /system/bin BoxManager daemon-run \
+      </dev/null >>"$BOX_ROOT/run/daemon/daemon.log" 2>&1 &
+    exit 0
+    ;;
+  worker)
+    # An existing job must be marked failed by the worker, not abandoned.
+    . "${0%/*}/box.policy" || exit 1
+    box_policy_detach_launcher 2>/dev/null || export BOX_WORKER_FREEZER_ERROR=1
+    ;;
+  scheduler-start|scheduler)
+    set -- daemon-start
+    ;;
+esac
+exec /system/bin/app_process /system/bin BoxManager "$@"

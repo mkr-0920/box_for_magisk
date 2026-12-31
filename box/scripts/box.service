@@ -1,12 +1,28 @@
 #!/system/bin/sh
-# Validate settings.ini
-if ! /system/bin/sh -n /data/adb/box/settings.ini 2>"/data/adb/box/run/settings_err.log"; then
-  echo "Err: settings.ini contains a syntax error" | tee -a "/data/adb/box/run/settings_err.log"
-  exit 1
+scripts_dir="${0%/*}"
+. "${scripts_dir}/box.policy" || exit 1
+
+if [ "$1" = stop ]; then
+  # Even a broken configuration must not prevent stopping the owned PID.
+  export PATH="/data/adb/magisk:/data/adb/ksu/bin:/data/adb/ap/bin:$PATH:/system/bin"
+  box_run=/data/adb/box/run
+  box_pid="${box_run}/box.pid"
+  current_time=$(date +"%I:%M %P")
+  bin_name=Box
+  log() { echo "$current_time [$1]: $2" | tee -a "${box_run}/runs.log"; }
+else
+  if ! /system/bin/sh -n /data/adb/box/settings.ini 2>"/data/adb/box/run/settings_err.log"; then
+    echo "Err: settings.ini contains a syntax error" | tee -a "/data/adb/box/run/settings_err.log"
+    exit 1
+  fi
+  source /data/adb/box/settings.ini
 fi
 
-scripts_dir="${0%/*}"
-source /data/adb/box/settings.ini
+mihomo=false
+if [ "$bin_name" = clash ] && [ "${xclash_option:-mihomo}" = mihomo ]; then
+  mihomo=true
+  clash_config="${box_dir}/clash/.box-runtime.yaml"
+fi
 
 PROPFILE="/data/adb/modules/box_for_root/module.prop"
 log_backup="false"
@@ -34,26 +50,18 @@ box_check_logs() {
 }
 
 box_bin_alive() {
-  local PID=$(<"${box_pid}" 2>/dev/null)
-  if ! kill -0 "$PID" >/dev/null; then
+  if ! box_policy_running; then
     log Error "$(<"${box_run}/${bin_name}.log")"
-    log Error "${bin_name} service is not running."
-    log Error "please check ${bin_name}.log for more information."
-    log Error "killing stale pid $PID"
-    for bin in "${bin_list[@]}"; do
-      killall -15 "${bin}" >/dev/null || busybox pkill -15 "${bin}" >/dev/null 2>&1 
-    done
+    log Error "${bin_name} service is not running. Please check ${bin_name}.log."
     "${scripts_dir}/box.iptables" disable >/dev/null 2>&1
-    [ -f "${box_pid}" ] && rm -f "${box_pid}"
+    rm -f "${box_pid}"
     exit 1
-  else
-    return 0
   fi
 }
 
 box_run_crontab() {
   # Stop crond if it is running (optional)
-  pkill -f "busybox crond" >/dev/null 2>&1
+  stop_cron
   # Prepare crontab
   busybox crontab -c "${box_run}" -r
   echo "# cron tasks for root" > "${box_run}/root"
@@ -103,21 +111,19 @@ xclash() {
 }
 
 box_ownership() {
-  # Set ownership and permission of kernel directory
-  chown -R ${box_user_group} ${box_dir}
-  chmod -R 644 ${box_dir}/${bin_name}
-
-  chown ${box_user_group} ${bin_path}
-  chmod 6755 ${bin_path}
-
-  chmod 0700 ${box_dir}/bin/yq
-  chmod 0700 ${box_dir}/bin/curl
+  # Never recursively chmod the configuration tree: directories need search
+  # permission and runtime credentials must keep their original file mode.
+  chown "${box_user_group}" "${bin_path}" || return 1
+  chmod 6755 "${bin_path}" || return 1
+  for tool in yq curl; do
+    [ ! -f "${bin_dir}/$tool" ] || chmod 0700 "${bin_dir}/$tool" || return 1
+  done
 }
 
 box_permission() {
   if [[ "${box_user_group}" == @(root:net_admin|0:3005) && -f "${bin_path}" ]]; then
     # Set ownership and permission of kernel directory
-    box_ownership
+    box_ownership || exit 1
     log Info "Using kernel in ${bin_path}."
   else
     if  [[ "${box_user_group}" != @(root:net_admin|0:3005) ]]; then
@@ -284,7 +290,7 @@ prepare_singbox() {
   fi
 }
 
-prepare_clash() {
+prepare_premium() {
   # check configuration file
   if ! [ -f "${clash_config}" ]; then
     log Error "configuration file ${clash_config} not found"
@@ -456,18 +462,19 @@ box_run_bin() {
       fi
       ;;
     clash)
-      prepare_clash
-      if ${bin_path} -t -d "${box_dir}/${bin_name}" -f "${clash_config}" > "${box_run}/${bin_name}.log" 2>&1; then
-        nohup busybox setuidgid "${box_user_group}" "${bin_path}" -d "${box_dir}/${bin_name}" -f "${clash_config}" > "${bin_log}" 2>&1 &
-        PID=$!
-        echo -n $PID > "${box_pid}"
-        sleep 1
-      else
-        prop_description
-        log Error "$(<"${box_run}/${bin_name}.log")"
-        log Error "configuration failed. Please check the ${box_run}/${bin_name}.log file."
-        exit 1
+      if [ "$mihomo" = false ]; then
+        prepare_premium
+        if ! "${bin_path}" -t -d "${box_dir}/clash" -f "${clash_config}" > "${box_run}/clash.log" 2>&1; then
+          prop_description
+          log Error "$(<"${box_run}/clash.log")"
+          exit 1
+        fi
       fi
+      # Mihomo's runtime was validated by box.api prepare before stopping the old process.
+      nohup busybox setuidgid "${box_user_group}" "${bin_path}" -d "${box_dir}/clash" -f "${clash_config}" > "${bin_log}" 2>&1 &
+      PID=$!
+      echo -n "$PID" > "${box_pid}"
+      sleep 1
       ;;
     xray)
       # set network_mode variable value to "tproxy"
@@ -568,9 +575,8 @@ box_cgroup() {
 # This script retrieves information about a running binary process and logs it to a log file.
 box_bin_status() {
   # Get the process ID of the binary
-  local PID=$(busybox pidof ${bin_name})
-
-  if [ -z "$PID" ]; then
+  local PID
+  if ! PID=$(box_policy_pid); then
     log Error "${bin_name} is not running."
     return 1
   fi
@@ -616,11 +622,12 @@ box_bin_status() {
   fi
 
   # Check battery temperature
-  temperature_celsius=$(($(cat /sys/class/power_supply/battery/temp) / 10))
-  log Info "battery temperature: ${temperature_celsius}°C"
+  if read -r battery_temp 2>/dev/null < /sys/class/power_supply/battery/temp; then
+    log Info "battery temperature: $((battery_temp / 10))°C"
+  fi
 
   # Get the running time of the binary
-  running_time=$(busybox ps -o comm,etime | grep ${bin_name} | busybox awk '{print $2}')
+  running_time=$(busybox ps -o pid,etime | busybox awk -v pid="$PID" '$1 == pid {print $2}')
   if [ -n "${running_time}" ]; then
     log Info "${bin_name} running time: ${running_time}"
   else
@@ -633,11 +640,7 @@ box_bin_status() {
   localDNS=($(dumpsys connectivity | awk -F'[ ,]' '/DnsAddresses:/ { for (i=1; i<=NF; i++) if ($i ~ /^\/.*$/) print substr($i, 2) }' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | sort -u))
   log Info "local DNS: ${localDNS[*]}"
 
-  # Save the process ID to the pid file
-  if [ -n "$PID" ]; then
-    sed -Ei "s/^description=(\[.*][[:space:]]*)?/description=[ $current_time | ⭕ $bin_name service is running!!! ] /g" "$PROPFILE"
-    echo -n "$PID" > "${box_pid}"
-  fi
+  sed -Ei "s/^description=(\[.*][[:space:]]*)?/description=[ $current_time | ⭕ $bin_name service is running!!! ] /g" "$PROPFILE" || log Warning "Could not update module description"
 }
 
 start_box() {
@@ -662,42 +665,6 @@ start_box() {
     } | tee -a "${box_log}" >/dev/null 2>&1
   fi
 
-  # Update iptables if bin_name is still running
-  # PIDS=("clash" "xray" "sing-box" "v2fly")
-  PIDS=("${bin_list[@]}")
-  PID=""
-  i=0
-
-  while [ -z "$PID" ] && [ "$i" -lt "${#PIDS[@]}" ]; do
-    PID=$(busybox pidof "${PIDS[$i]}")
-    i=$((i+1))
-  done
-
-  if [ -n "$PID" ]; then
-    pid_name="${box_dir}/run/pid_name.txt"
-    ps -p $PID -o comm= > "${pid_name}"
-    sed -i '/^[[:space:]]*$/d' "${pid_name}"
-    log Debug "$(<"${pid_name}")(PID: $PID) service is still running, auto restart BOX."
-    rm -f "${pid_name}"
-    stop_box
-    start_box && "${scripts_dir}/box.iptables" renew
-    exit 1
-  fi
-
-  # Checks if bin_name is defined
-  case "${bin_name}" in
-    clash|xray|sing-box|v2fly|hysteria)
-      log Info "Good day"
-      [ "${bin_name}" = "clash" ] && {
-        xclash || exit 1
-      }
-      ;;
-    *)
-      log Error "bin_name: [ ${bin_name} ] unknown not defined."
-      exit 1
-      ;;
-  esac
-
   # apk manager check
   # versionName=$(dumpsys package xyz.chz.bfm | grep versionName | busybox awk -F '=' '{print $2}' | sed 's/-.*//')
   # if [[ -n "${versionName}" && $(echo "${versionName}" | busybox awk '{print ($1 < 1.13)}') -eq 1 ]]; then
@@ -717,23 +684,15 @@ start_box() {
     log Info "Current $(which busybox) v${busybox_code}"
   fi
 
-  # Check permissions, check for bin existence, delete old logs, create a TUN if necessary, run box, and wait for 1 second
-  box_permission
-  box_check_bin
   box_check_logs
-
   # Execute the create_tun_link functions
   # if [[ "${network_mode}" == @(mixed|tun) ]]; then
     # create_tun_link
   # fi
 
-  # Execute box_run_crontab if run_crontab is not equal to "false"
-  [ "${run_crontab}" = "true" ] && box_run_crontab || log Info "crontab disabled."
-
-  if [ -z "${proxy_mode}" ]; then
-    M1=$(busybox awk '!/^ *#/ && /mode:/{print $0}' "${pkg_config}")
-    [ -z $M1 ] && printf "\nmode:white" >> "${pkg_config}"
-    log Debug "prox mode is empty, add mode:white in ${pkg_config}"
+  # Modern builds schedule updates in the daemon, independently of the core.
+  if [ ! -f "${box_dir}/tools/box-manager.dex" ] && [ "$run_crontab" = true ]; then
+    box_run_crontab
   fi
 
   # Execute the box_cgroup, box_run_bin, box_detected_port, box_bin_alive,box_bin_status functions
@@ -746,7 +705,15 @@ start_box() {
     box_bin_alive || break
     count=$((count + 1))
   done
-  box_bin_status
+  if ! box_policy_check_freezer "$PID"; then
+    log Error "Core cgroup check failed; cancelling startup."
+    stop_box || log Error "Could not stop the failed core."
+    return 1
+  fi
+  box_bin_status || exit 1
+
+  # Refresh the dashboard link without overwriting the module control page.
+  "${scripts_dir}/box.tool" webroot >/dev/null 2>&1
 
   # OOM Killer
   # box_pid=$(cat ${box_pid})
@@ -769,68 +736,56 @@ start_box() {
 }
 
 stop_box() {
+  local pid attempt
   stop_cron
-  # Kill each binary using a loop
-  for bin in "${bin_list[@]}"; do
-    # Check if the binary is running using pgrep
-    if busybox pgrep "${bin}" >/dev/null; then
-      # Use `busybox pkill` to kill the binary with signal 15, otherwise use `killall`.
-      if busybox pkill -15 "${bin}" >/dev/null; then
-        : # Do nothing if busybox pkill is successful
-      else
-        killall -15 "${bin}" >/dev/null || kill -15 "$(busybox pidof "${bin}")" >/dev/null 2>&1
+  if pid=$(box_policy_pid); then
+    kill -15 "$pid" 2>/dev/null
+    attempt=0
+    while [ "$(box_policy_pid)" = "$pid" ]; do
+      if [ "$attempt" -eq 25 ]; then
+        log Warning "Box PID $pid did not exit after SIGTERM; forcing shutdown."
+        [ "$(box_policy_pid)" != "$pid" ] || kill -9 "$pid" 2>/dev/null
+      elif [ "$attempt" -ge 35 ]; then
+        log Error "Box PID $pid is still running."
+        return 1
       fi
-    fi
-  done
-  # Check if the binary has stopped
-  sleep 0.5
-  if ! busybox pidof "${bin_name}" >/dev/null; then
-    # Delete the `box.pid` file if it exists
-    if [ -f "${box_pid}" ]; then
-      rm -f "${box_pid}"
-    fi
-    log Warning "${bin_name} shutting down, service is stopped."
-    TOAST=1 log Warning "${bin_name} disconnected."
-
-    [ -t 1 ] && echo -e "${white}━━━━━━━━━━━━━━━━━━${normal}"
-  else
-    log Warning "${bin_name} Not stopped; may still be shutting down or failed to shut down."
-    force_stop
+      sleep 0.2
+      attempt=$((attempt + 1))
+    done
   fi
-
-  sed -Ei "s/^description=(\[.*][[:space:]]*)?/description=[ $current_time | ❌ $bin_name shutting down, service is stopped !!! ] /g" "$PROPFILE"
+  if box_policy_running; then
+    log Error "Another Box process has started."
+    return 1
+  fi
+  rm -f "${box_pid}" || return 1
+  TOAST=1 log Warning "${bin_name} disconnected."
+  sed -Ei "s/^description=(\[.*][[:space:]]*)?/description=[ $current_time | ❌ $bin_name service is stopped ] /g" "$PROPFILE" || log Warning "Could not update module description"
 }
 
 stop_cron() {
-# Stop crond with pkill
-if ! busybox pkill -f "busybox crond" >/dev/null; then
-  # If pkill fails, find and kill the process
-  cronkill=$(busybox pgrep -f "crond -c ${box_run}")
-  for cron in ${cronkill[@]}; do
-    kill -15 "${cron}" >/dev/null 2>&1
-  done
-fi
-}
-
-force_stop() {
-  # try forcing it to shut down.
-  log Warning "try forcing it to shut down."
-  for bin in "${bin_list[@]}"; do
-    # Use `busybox pkill` to kill the binary with signal 9, otherwise use `killall`.
-    if busybox pkill -9 "${bin}"; then
-      : # Do nothing if busybox pkill is successful
-    else
-      if command -v killall >/dev/null; then
-        killall -9 "${bin}" >/dev/null || true
-      else
-        pkill -9 "${bin}" >/dev/null || true
-      fi
+  # Only stop this module's legacy crond. The independent manager scheduler stays alive.
+  for cron in $(busybox pgrep -f "crond -c ${box_run}"); do
+    if tr '\000' '\n' < "/proc/$cron/cmdline" 2>/dev/null | grep -Fxq "${box_run}"; then
+      kill -15 "$cron" >/dev/null 2>&1
     fi
   done
-  sleep 0.5
-  if ! busybox pidof "${bin_name}" >/dev/null; then
-    log Warning "done, YOU can sleep peacefully."
-    rm -f "${box_pid}"
+}
+
+prepare_start() {
+  local manager="${box_dir}/tools/box-manager.dex" prepare_log="${box_run}/prepare.log"
+  if [ "$mihomo" = true ] || [ -f "$manager" ]; then
+    "${scripts_dir}/box.api" guard-start > "$prepare_log" 2>&1 || { cat "$prepare_log" >&2; return 1; }
+  fi
+  case "$bin_name" in
+    clash) xclash || return 1 ;;
+    xray|sing-box|v2fly|hysteria) ;;
+    *) log Error "Unknown core: $bin_name"; return 1 ;;
+  esac
+  box_permission
+  box_check_bin
+  if [ "$mihomo" = true ] || [ -f "$manager" ]; then
+    "${scripts_dir}/box.api" prepare > "$prepare_log" 2>&1 || { cat "$prepare_log" >&2; return 1; }
+    prepared=true
   fi
 }
 
@@ -840,25 +795,52 @@ if ! command -v busybox &> /dev/null; then
   exit 1
 fi
 
-if command -v ksud &>/dev/null; then
- $scripts_dir/box.tool webroot >/dev/null 2>&1
-fi
+# Boot, network and manual requests can arrive together. Do not let a second
+# caller replace box.pid between ownership verification and signalling.
+release_service() {
+  if [ "$prepared" = true ]; then
+    "$scripts_dir/box.api" start-failed >> "$box_run/prepare.log" 2>&1
+  fi
+  rmdir "$service_lock"
+}
 
 case "$1" in
-  start)
-    stop_box >/dev/null 2>&1
-    start_box
+  start|restart|stop)
+    boot_id=$(cat /proc/sys/kernel/random/boot_id) || exit 1
+    service_lock="$box_run/service.lock.$boot_id"
+    mkdir "$service_lock" 2>/dev/null || { log Error "Another Box service operation is in progress."; exit 1; }
+    prepared=false
+    trap release_service EXIT
+    trap 'exit 1' HUP INT TERM
+    ;;
+esac
+
+case "$1" in
+  start|restart)
+    box_policy_detach_launcher || exit 1
+    # Validate first so a bad pending configuration cannot take down a working service.
+    prepare_start || exit 1
+    if [ "$1" != start ] || box_policy_running; then
+      "${scripts_dir}/box.iptables" disable || exit 1
+    fi
+    stop_box || exit 1
+    start_box || exit 1
+    prepared=false
+    release_service || exit 1
+    trap - EXIT HUP INT TERM
+    if [ "$1" != start ]; then
+      "${scripts_dir}/box.iptables" renew || exit 1
+    fi
     ;;
   stop)
-    stop_box
-    ;;
-  restart)
-    "${scripts_dir}/box.iptables" disable && stop_box
-    sleep 0.5
-    start_box && "${scripts_dir}/box.iptables" renew
+    stop_box || exit 1
+    # A direct service start can be stopped before iptables confirms it.
+    if [ -f "$box_run/preparing.json" ]; then
+      "$scripts_dir/box.api" start-failed >> "$box_run/prepare.log" 2>&1 || exit 1
+    fi
     ;;
   status)
-    if busybox pidof "${bin_name}" >/dev/null; then
+    if box_policy_running; then
       case "${bin_name}" in
         clash) echo "${yellow}$("${bin_path}" -v)${normal}";;
         *) echo "${yellow}$("${bin_path}" version)${normal}";;
@@ -869,12 +851,20 @@ case "$1" in
     fi
     ;;
   cron)
+    if [ -f "${box_dir}/tools/box-manager.dex" ]; then
+      "${scripts_dir}/box.api" schedule.save eyJlbmFibGVkIjp0cnVlfQ==
+      exit $?
+    fi
     run_crontab="true"
     stop_cron
     sleep 0.5
     box_run_crontab
     ;;
   kcron)
+    if [ -f "${box_dir}/tools/box-manager.dex" ]; then
+      "${scripts_dir}/box.api" schedule.save eyJlbmFibGVkIjpmYWxzZX0=
+      exit $?
+    fi
     stop_cron
     ;;
   help|-h|--help|"")

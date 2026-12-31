@@ -1,5 +1,23 @@
 <!DOCTYPE html>
-<script>
-    document.location = 'http://127.0.0.1:9090/ui/'
-</script>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <title>Box 模块管理</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <header><button id="back" class="icon-button" aria-label="返回上一页" hidden>‹</button><div><strong>Box</strong><p>模块管理</p></div><button id="refresh" class="text-button">刷新</button></header>
+  <main id="page" aria-live="polite"><h1>正在读取模块</h1><p class="muted">服务停止时也可管理本地配置。</p></main>
+  <div id="notice" role="status" aria-live="polite" hidden></div>
+  <nav aria-label="模块管理导航">
+    <button data-page="overview" aria-current="page"><span aria-hidden="true">◉</span>概览</button>
+    <button data-page="subscriptions"><span aria-hidden="true">↻</span>订阅</button>
+    <button data-page="network"><span aria-hidden="true">⇄</span>网络</button>
+    <button data-page="tasks"><span aria-hidden="true">≡</span>任务</button>
+    <button data-page="settings"><span aria-hidden="true">⚙</span>设置</button>
+  </nav>
+</body>
 </html>

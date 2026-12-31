@@ -15,9 +15,11 @@ fi
 
 # Help function
 help() {
-    echo -e "${CYAN}Usage: $0 {start|stop|s <args>|i <args>|u|x|r|t <args>}${RESET}\n"
+    echo -e "${CYAN}Usage: $0 {start|stop|status|autostart <on|off|status>|s <args>|i <args>|u|x|r|t <args>}${RESET}\n"
     echo -e "  ${YELLOW}start${RESET}    : Start Box (service and iptables)"
     echo -e "  ${YELLOW}stop${RESET}     : Stop Box (iptables and service)"
+    echo -e "  ${YELLOW}status${RESET}   : Show running/stopped state"
+    echo -e "  ${YELLOW}autostart <on|off|status>${RESET} : Save or show automatic startup preference"
     echo -e "  ${YELLOW}s <args>${RESET} : Run command to box.service with extra arguments"
     echo -e "  ${YELLOW}i <args>${RESET} : Run command to box.iptables with extra arguments"
     echo -e "  ${YELLOW}t <args>${RESET} : Run tools from box.tool with extra arguments"
@@ -39,16 +41,23 @@ post_ui() {
 case "$1" in
     start)
         echo -e "${YELLOW}Starting Box...${RESET}"
-        su -c '/data/adb/box/scripts/box.service start'
-        su -c '/data/adb/box/scripts/box.iptables enable'
+        su -c '/data/adb/box/scripts/box.tool service start'
         ;;
     stop)
         echo -e "${YELLOW}Stopping Box...${RESET}"
-        su -c '/data/adb/box/scripts/box.iptables disable'
-        su -c '/data/adb/box/scripts/box.service stop'
+        su -c '/data/adb/box/scripts/box.tool service stop'
         ;;
     s)
         su -c "/data/adb/box/scripts/box.service ${2}"
+        ;;
+    status)
+        su -c '/data/adb/box/scripts/box.tool service-state'
+        ;;
+    autostart)
+        case "${2:-status}" in
+            on|off|status|get) su -c "/data/adb/box/scripts/box.tool autostart ${2:-status}" ;;
+            *) echo 'Usage: sbfr autostart {on|off|status}' >&2; exit 1 ;;
+        esac
         ;;
     i)
         su -c "/data/adb/box/scripts/box.iptables ${2}"

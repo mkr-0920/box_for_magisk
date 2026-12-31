@@ -1,0 +1,219 @@
+#!/system/bin/sh
+# Startup preferences are data: do not source settings.ini to read them.
+
+box_policy_awk() {
+  local policy_busybox
+  for policy_busybox in /data/adb/ksu/bin/busybox /data/adb/ap/bin/busybox /data/adb/magisk/busybox; do
+    if [ -x "$policy_busybox" ]; then
+      "$policy_busybox" awk "$@"
+      return $?
+    fi
+  done
+  awk "$@"
+}
+
+box_policy_read() {
+  case "$1" in auto_start|manager_service_control) ;; *) return 1 ;; esac
+  local policy_file="${2:-/data/adb/box/settings.ini}"
+  [ -r "$policy_file" ] || { echo "Cannot read $policy_file" >&2; return 1; }
+  box_policy_awk -v key="$1" '
+    $0 ~ "^[[:space:]]*" key "[[:space:]]*=" {
+      value = $0
+      sub("^[[:space:]]*" key "[[:space:]]*=[[:space:]]*", "", value)
+      sub(/[[:space:]]*#.*$/, "", value)
+      sub(/[[:space:]]*$/, "", value)
+      if (value == "\"true\"" || value == "\047true\047") value = "true"
+      if (value == "\"false\"" || value == "\047false\047") value = "false"
+      count++
+      if (value != "true" && value != "false") invalid = 1
+    }
+    END {
+      if (!count) exit 2
+      if (count != 1 || invalid) exit 1
+      print value
+    }
+  ' "$policy_file"
+}
+
+box_policy_get() {
+  local value result
+  if value=$(box_policy_read "$1" "${2:-/data/adb/box/settings.ini}"); then result=0; else result=$?; fi
+  case "$result" in
+    0) echo "$value" ;;
+    2)
+      if [ -f "${3:-/data/adb/box/manual}" ]; then echo false; else echo true; fi
+      ;;
+    *) echo "Invalid startup preference: $1" >&2; return 1 ;;
+  esac
+}
+
+box_policy_module_enabled() {
+  local policy_moddir="${1:-/data/adb/modules/box_for_root}"
+  [ -d "$policy_moddir" ] && [ ! -f "$policy_moddir/disable" ] && [ ! -f "$policy_moddir/remove" ]
+}
+
+box_policy_can_start() {
+  local value
+  box_policy_module_enabled "${1:-/data/adb/modules/box_for_root}" || return 1
+  value=$(box_policy_get auto_start "${2:-/data/adb/box/settings.ini}" "${3:-/data/adb/box/manual}") || return 1
+  [ "$value" = true ]
+}
+
+# Only the unified hierarchy controls Android's cached-app freezer. Don't
+# disturb the separate memory, cpu, cpuset or blkio controllers.
+box_policy_v2_group() {
+  local file="/proc/$1/cgroup"
+  if [ ! -e "$file" ] && [ ! -e /sys/fs/cgroup/cgroup.controllers ]; then
+    return 0
+  fi
+  box_policy_awk '/^0::\// {print substr($0,4); exit}' "$file" 2>/dev/null || {
+    echo "BOX_FREEZER: unreadable /proc/$1/cgroup; check root permissions." >&2
+    return 1
+  }
+}
+
+box_policy_app_group() {
+  printf '%s\n' "$1" | grep -Eq '^/(apps/)?uid_[0-9]+/pid_[0-9]+(/|$)'
+}
+
+# Call directly in the dedicated launcher before forking the daemon. nohup
+# changes signal handling, not cgroup inheritance. Never move the caller.
+box_policy_detach_launcher() {
+  local group launcher=$$
+  group=$(box_policy_v2_group "$launcher") || return 1
+  box_policy_app_group "$group" || return 0
+  if [ ! -f /sys/fs/cgroup/cgroup.controllers ] || [ ! -f /sys/fs/cgroup/cgroup.procs ] ||
+     ! printf '%s\n' "$launcher" 2>/dev/null > /sys/fs/cgroup/cgroup.procs ||
+     [ "$(box_policy_v2_group "$launcher")" != / ]; then
+    echo "BOX_FREEZER: inherited $group; cannot isolate Box. Check root permissions or start via adb." >&2
+    return 1
+  fi
+}
+
+# This check is also used by read-only diagnostics. A thawed manager is
+# still a risk: closing it can freeze every thread in this group again.
+box_policy_check_freezer() {
+  local group
+  group=$(box_policy_v2_group "$1") || return 1
+  case "$group" in ''|/) return 0 ;; esac
+  if grep -qx 'frozen 1' "/sys/fs/cgroup$group/cgroup.events" 2>/dev/null; then
+    echo "BOX_FREEZER: frozen PID $1 in $group; reopen the manager and restart Box." >&2
+    return 1
+  fi
+  if box_policy_app_group "$group"; then
+    echo "BOX_FREEZER: inherited $group; restart Box before closing the manager." >&2
+    return 1
+  fi
+}
+
+# A reused PID, another app's core and an offline check are not our service.
+# In-place upgrades can leave a running binary with the " (deleted)" suffix.
+box_policy_core_matches() {
+  local exe=${1%" (deleted)"} root=/data/adb/box
+  # customize.sh moves the live executable before restoring run/box.pid.
+  case "${exe%/bin/*}" in
+    /data/adb/box_backup.??????????) exe="$root/bin/${exe#*/bin/}" ;;
+  esac
+  case "$exe" in
+    "$root/bin/xclash/mihomo"|"$root/bin/xclash/premium") exe="$root/bin/clash" ;;
+    "$root/bin/hysteria.bak") exe="$root/bin/hysteria" ;;
+  esac
+  case "$exe:$2" in
+    "$root/bin/clash:$exe -d $root/clash -f $root/clash/"*) ;;
+    "$root/bin/sing-box:$exe run -D $root/sing-box -c $root/sing-box/"*) ;;
+    "$root/bin/hysteria:$exe -c $root/hysteria/"*) ;;
+    "$root/bin/xray:$exe run -confdir $root/xray ") ;;
+    "$root/bin/v2fly:$exe run -d $root/v2fly ") ;;
+    *) return 1 ;;
+  esac
+}
+
+box_policy_pid() {
+  local policy_pid policy_exe policy_args
+  policy_pid=$(cat "${1:-/data/adb/box/run/box.pid}" 2>/dev/null) || return 1
+  case "$policy_pid" in ""|0*|1|*[!0-9]*) return 1 ;; esac
+  kill -0 "$policy_pid" 2>/dev/null || return 1
+  policy_exe=$(readlink "/proc/$policy_pid/exe" 2>/dev/null) || return 1
+  policy_args=$(tr '\000' ' ' 2>/dev/null < "/proc/$policy_pid/cmdline") || return 1
+  box_policy_core_matches "$policy_exe" "$policy_args" || return 1
+  echo "$policy_pid"
+}
+
+box_policy_running() {
+  box_policy_pid "$@" >/dev/null
+}
+
+box_policy_service_state() {
+  if box_policy_running; then echo running; else echo stopped; fi
+}
+
+# Match Box's absolute handler argument, never other modules' inotifyd jobs.
+box_policy_stop_watchers() {
+  local busybox="$1" dir="$2" pid handler
+  for pid in $("$busybox" pgrep -f '(^|[ /])inotifyd '); do
+    for handler in box.inotify net.inotify ctr.inotify; do
+      if tr '\000' '\n' 2>/dev/null < "/proc/$pid/cmdline" | grep -Fxq "$dir/$handler"; then
+        kill "$pid" 2>/dev/null
+        break
+      fi
+    done
+  done
+}
+
+# A subshell keeps traps and lock cleanup local to this write.
+box_policy_set() (
+  local policy_key="$1" policy_value="$2" policy_file="${3:-/data/adb/box/settings.ini}"
+  local policy_lock="${policy_file}.policy.lock" policy_tmp="" policy_content="" attempts=0
+  case "$policy_key" in auto_start|manager_service_control) ;; *) return 1 ;; esac
+  case "$policy_value" in true|false) ;; *) return 1 ;; esac
+  [ -f "$policy_file" ] && [ ! -L "$policy_file" ] || { echo "Invalid settings file" >&2; return 1; }
+  until mkdir "$policy_lock" 2>/dev/null; do
+    attempts=$((attempts + 1))
+    [ "$attempts" -lt 10 ] || { echo "Settings are being saved; try again" >&2; return 1; }
+    sleep 0.2
+  done
+  trap 'rm -f "$policy_tmp" "$policy_content"; rmdir "$policy_lock"' EXIT
+  trap 'exit 1' HUP INT TERM
+  policy_tmp=$(mktemp "${policy_file}.policy.XXXXXX") || return 1
+  policy_content=$(mktemp "${policy_file}.content.XXXXXX") || return 1
+  cp -p "$policy_file" "$policy_tmp" || return 1
+  box_policy_awk -v key="$policy_key" -v value="$policy_value" '
+    $0 ~ "^[[:space:]]*" key "[[:space:]]*=" {
+      if (!written++) print key "=" value
+      next
+    }
+    { print }
+    END { if (!written) print "\n" key "=" value }
+  ' "$policy_file" > "$policy_content" || return 1
+  cat "$policy_content" > "$policy_tmp" || return 1
+  /system/bin/sh -n "$policy_tmp" || return 1
+  [ "$(box_policy_read "$policy_key" "$policy_tmp")" = "$policy_value" ] || return 1
+  mv -f "$policy_tmp" "$policy_file" || return 1
+)
+
+box_policy_migrate() {
+  local policy_key policy_value
+  for policy_key in auto_start manager_service_control; do
+    policy_value=$(box_policy_get "$policy_key" "$1" "$2") || policy_value=false
+    box_policy_set "$policy_key" "$policy_value" "$3" || return 1
+  done
+  [ ! -f "$2" ] || rm -f "$2" || return 1
+}
+
+box_policy_autostart() {
+  local value
+  case "$1" in
+    get) box_policy_get auto_start ;;
+    status|"")
+      value=$(box_policy_get auto_start) || return 1
+      echo "auto_start=$value"
+      echo "service=$(box_policy_service_state)"
+      ;;
+    on|off)
+      if [ "$1" = on ]; then value=true; else value=false; fi
+      box_policy_set auto_start "$value" || return 1
+      echo "auto_start=$value; current service state unchanged"
+      ;;
+    *) echo "Usage: autostart {status|on|off|get}" >&2; return 1 ;;
+  esac
+}

@@ -9,8 +9,8 @@
 如果您不清楚如何配置此模块，建议使用以下应用程序：**ClashForAndroid、ClashMetaForAndroid、v2rayNG、Surfboard、SagerNet、AnXray、NekoBox、SFA** 等。
 
 ## 📦 安装
-• 从 [Releases](https://github.com/taamarin/box_for_magisk/releases) 下载模块 ZIP，并通过 `Magisk/APatch/KernelSU` 安装。安装时会询问是否下载完整包；您可以一次性下载全部文件，也可以稍后分别下载。安装完成后，请重启设备。  
-• 此模块支持通过 `Magisk/APatch/KernelSU 管理器`直接更新，更新后无需重启设备即可生效。
+• 在 `Magisk/APatch/KernelSU` 管理器中安装模块 ZIP，然后重启。安装不下载内核；覆盖升级会保留已装内核和现有配置。
+• 首次打开「概览」，按提示安装 Mihomo、添加订阅或导入已有配置，再启动代理。
 
 ### 内核更新
 此模块包含以下内核：  
@@ -48,6 +48,38 @@ su -c /data/adb/box/scripts/box.tool all
 • 请根据需要自定义各内核的配置文件。脚本会检查配置是否有效，并将检查结果保存在 `/data/adb/box/run/runs.log`。  
 • **提示：**`clash` 和 `sing-box` 均提供透明代理脚本。更多配置说明请参阅官方文档：[Clash](https://github.com/Dreamacro/clash/wiki/configuration)（master 分支已删除）和 [sing-box](https://sing-box.sagernet.org/configuration/outbound/)。
 
+### 使用 Mihomo 纯 TUN
+
+在「网络 → 代理模式与端口」选择 TUN，保存后重启服务。直接编辑 `settings.ini` 时，使用 `bin_name="clash"`、`xclash_option="mihomo"` 和 `network_mode="tun"`。
+
+编辑源配置（默认 `clash/config.yaml`）即可。启动和热重载都会生成并校验 `clash/.box-runtime.yaml`，不要直接编辑它。若要沿用 YAML 中的应用过滤，保持模块默认的空黑名单。需要分开处理主用户与工作资料时，请在应用列表中指定用户 ID。
+
+在「订阅 → 添加订阅」粘贴链接，点「添加并下载」。下载和校验成功后会自动加入列表，不切换当前代理配置。只有无法识别类型时才需要手动选择。
+
+名称留空时，Box 依次尝试链接中的备注、服务端标题、下载文件名、配置名称和 Sub-Store 路径中的名称。都没有时会显示「我的订阅」并区分重名项。手动填写或编辑过的名称优先，更新不会改掉它。
+
+切换到已下载的配置时，点订阅旁的「使用缓存」，然后在概览应用或启动代理。此操作不用重新下载；即使最近一次订阅更新失败，仍可使用此前验证过的缓存。
+
+订阅更新成功后，不再使用的旧缓存会清理；内容没变就复用原文件。正在运行、待应用或手工档案引用的文件，要等不再使用时才清理。Box 不再自动保留历史配置。想保留某一版，可手动保存配置档案或导出备份。
+
+要删除已保存的当前配置，先停止代理，再到「设置 → 当前配置」删除。要取消一次尚未应用的更改，在概览点「丢弃待应用配置」；这不会停止代理，也不会删除当前配置。订阅和手工档案分别在各自页面删除。
+
+概览里的「验证配置」、内核页的「校验配置」和 `box.tool check` 都优先检查下次启动要用的待应用配置；没有待应用配置时才检查当前文件。验证不会启动代理或提交配置。
+
+### 管理器退到后台后断网
+
+如果打开 SukiSU 就恢复、切到后台又断网，先看概览中的进程状态。旧版从 WebUI 启动的 Mihomo 可能和管理器一起被冻结。这时 PID 和 TUN 网卡仍在，但 DNS 查询和本地控制面板都会超时。
+
+升级后若提示内核已冻结或可能随管理器冻结，点「重启服务」。只重载订阅不会改变进程所属的组。新版在启动前将 Box 的启动脚本移出 Android 应用冻结组，再检查内核进程，无需关闭系统冻结功能。
+
+复查时，先从 WebUI 启动服务，再切到后台。保持管理器在后台，从终端执行下面的命令，检查内核所属的冻结组、TUN 接口、路由和转发规则。看到 `OK` 后，另用浏览器打开网页，确认实际解析和连接也正常。
+
+```shell
+su -c '/data/adb/box/scripts/box.iptables check'
+```
+
+如果出现「转发检查繁忙」，说明其他进程正在修改防火墙，Box 重试后仍无法读取规则。此时无需重启，等下一次巡检或稍后刷新即可。若提示规则缺失，再查看「网络 → 网络与服务诊断」中的检查结果。
+
 ### 应用、进程和网络接口过滤
 • 默认情况下，BFR 会代理所有 Android 用户的所有应用流量。  
 • 应用过滤配置位于 `/data/adb/box/package.list.cfg`，而非 `settings.ini`。设置 `mode:blacklist`（默认值）可代理除列表中应用以外的所有应用；设置 `mode:whitelist` 则只代理列表中的应用。每行填写一个 Android 包名，也可在包名前加用户 ID，例如 `0:com.example.app`。  
@@ -78,20 +110,73 @@ su -c /data/adb/box/scripts/box.tool all
 • 若要在连接 Wi-Fi 时绕过代理，请添加 `ignore wlan+`。若要代理热点流量，请确保热点接口前缀包含在 `allow` 列表中。MediaTek 设备的接口名称可能是 **ap+** 或 **wlan+**。  
 • 可使用 `ifconfig` 命令查看 AP 接口名称。
 
+### ctwap 系统 DNS 修复
+
+打开「网络 → ctwap DNS」查看当前系统地址。输入首选 IPv4 和可选的备用 IPv4，点「保存并立即设置」，即使地址相同也会重新写入并回读确认。「仅保存」只更新以后补配使用的地址。默认值为 `223.5.5.5` 和 `119.29.29.29`。
+
+默认网络为 ctwap、私人 DNS 已关闭且 Mihomo 纯 TUN 正常时，后台约每 30 秒复查一次，仅在系统 DNS 为空时补回。运营商下发的 DNS 不会被覆盖。如果运营商没有下发 DNS，但系统中已有来源不明的地址，只有手动点「保存并替换 DNS」才会替换。此功能不修改 Mihomo 上游 DNS。此功能使用 Android 私有接口，原版注入工具仅在 OnePlus PKG110 / Android 16 验证。
+
+模块不修改 APN 数据库。重新建立移动网络后，若系统没有发出相应的网络变化通知，可在连接就绪后手动检查：
+
+```shell
+# 只检查，不修改
+su -c 'sh /data/adb/box/scripts/ctwap-dns.sh --check'
+# 满足条件时注入 DNS
+su -c 'sh /data/adb/box/scripts/ctwap-dns.sh'
+```
+
+自动执行日志位于 `/data/adb/box/run/ctwap-dns.log`。工具源码和重新编译方法见 [tools/ctwap-dns](../tools/ctwap-dns/README.md)。
+
 ### 定时更新 Geo 数据和订阅
-• 编辑 `/data/adb/box/settings.ini`，将 `run_crontab="true"`，并按需将 `update_geo="true"` 和/或 `update_subscription="true"`。帮助信息中，`subs` 命令仅说明支持 Clash 订阅更新。
-• 使用 cron 语法设置 `interva_update`。默认值为 `0 0,6,12,18 * * *`（每天四次），并非 `@daily`。  
-• 可在 `/data/adb/box/crontab.cfg` 中添加其他计划任务：
+在「订阅 → 计划与应用方式」选择订阅源、更新频率，以及是否同时更新 Geo。首次初始化时从 `settings.ini` 迁移旧计划，默认时间为每天 0、6、12、18 点。下列命令分别开启和关闭计划：
 ```shell
 su -c /data/adb/box/scripts/box.service cron
 su -c /data/adb/box/scripts/box.service kcron
 ```
 
+## 模块管理 UI
+
+在 SukiSU Ultra、KernelSU 或 APatch 的模块 UI 中打开 Box，使用“概览、订阅、网络、任务、设置”五个页面。页面依赖模块自带的 Android 后端，代理停止或离线时仍可保存本地设置，不需要安装额外 App、Python 或 Node。
+
+- 订阅支持添加、编辑、停用、删除，选择节点订阅集合或一个完整配置来源；保存地址不会启动代理。Mihomo 支持原生 YAML/JSON 与含 `proxies` 数组的节点订阅；sing-box 支持完整原生 JSON。
+- 常驻后台按计划更新订阅。代理停止时仍能下载和验证，但只保存为待应用版本。重启或手动启动时才应用有效候选。
+- 「任务」显示更新结果、失败原因和可执行的下一步，关闭页面后仍会继续执行。需要排障时，到「设置 → 日志与诊断」选择日志类型，再点「查看所选日志」。
+- “网络”管理模式、端口、IPv6、应用范围、SSID、接口和 GID；保存后使用手动重启同时应用内核及转发规则。
+- “设置”提供配置档案和编辑/导入、内核更新与回退、Geo 数据、面板更新、备份恢复、日志和脱敏诊断。内核维护前须停止代理；Hysteria 不提供未经验证的离线校验能力。
+- Mihomo 配置和订阅解析器已内置，模块管理后端要求 Android 8 及以上。完整备份包含敏感链接，请妥善保管。
+- 升级自动保留旧设置、订阅元数据、档案及过滤列表，迁移期间暂停后台任务；旧 cron 订阅设置迁移为独立计划，不自动开启此前关闭的功能。
+
 ## ▶️ 启动与停止
-### 手动模式
-• 若要通过命令完全手动管理 BFR，请创建 `/data/adb/box/manual` 文件。在此模式下，BFR 不会自动启动，也无法通过 Magisk/KernelSU 管理器控制。
+### 后台在线，为什么代理还没启动？
+
+“后台在线”表示 Box 可以接收命令、检查内核状态和执行更新计划。“代理运行中”才表示内核正在运行且网络检查通过。模块启用时，开机会启动 Box 后台。关闭「自动启动代理」或点「停止代理」不会关闭后台。
+
+WebUI 通过本机 Unix 套接字把命令交给后台。后台调用服务脚本启动 Mihomo、加载转发规则，并在收到网络变化通知时复查 ctwap DNS。关闭页面不会取消已接收的任务。后台约每 30 秒检查一次代理状态，检查结果可在「网络 → 网络与服务诊断」中查看。健康检查用于报告异常，不会把你手动停止的代理重新拉起。
+
+若概览显示后台离线，点「恢复后台」，或执行下面的命令。恢复后台本身不会启动代理。若要同时关闭后台与代理，请在管理器中停用模块。
+
+```shell
+su -c '/data/adb/box/scripts/box.api daemon-start'
+```
+
+### 自动启动开关
+在 `/data/adb/box/settings.ini` 中设置 `auto_start=false`，可关闭开机和网络变化触发的自动启动，默认值为 `true`。也可以使用以下命令：
+
+```shell
+su -c 'sbfr autostart off'
+su -c 'sbfr autostart on'
+su -c 'sbfr autostart status'
+```
+
+如果找不到 `sbfr`，使用 `/data/adb/box/scripts/box.tool autostart off`（或 `on`、`status`）。保存开关只修改启动偏好，不改变当前服务状态。关闭后仍可使用启动命令和模块操作按钮；如果启用了网络停止策略，它仍可能停止手动启动的服务。
+
+`manager_service_control=true` 独立控制“在管理器中启用模块时立即启动服务”的联动。停用或卸载模块始终停止服务。KernelSU/APatch 的模块页面提供自动启动开关、服务控制和内核面板入口，代理停止时也能打开控制页；Magisk 可使用配置文件、命令行或模块操作按钮。
+
+更新时会单独保留启动偏好，即使跳过恢复其余配置也不会丢失。旧 `/data/adb/box/manual` 会迁移为关闭自动启动和管理器启用联动；仅覆盖脚本时，旧文件仅为缺少的新键提供默认值，已有新键优先。
 
 ### 启动与停止服务脚本
+日常使用 `su -c 'sbfr start'` 和 `su -c 'sbfr stop'`，由后台统一处理。排障时可绕过后台直接调用底层脚本，按下面的顺序执行完整的两步。单独运行 `box.service start` 只启动进程，转发检查通过后才会提交待应用配置。
+
 • BFR 服务脚本：`/data/adb/box/scripts/box.service`  
 • BFR iptables 脚本：`/data/adb/box/scripts/box.iptables`  
 ```shell

@@ -1,45 +1,67 @@
 #!/system/bin/sh
-
-events=$1
-# monitor_dir=$2
-# monitor_file=$3
-
-[ "$events" = "w" ] && [ -f "/data/adb/box/run/box.pid" ] || exit 0
-
+# Directory watch survives netd replacing rt_tables rather than editing it.
+case "$1" in w|y|n|apply) ;; *) exit 0 ;; esac
+[ -s /data/adb/box/run/box.pid ] || exit 0
+[ ! -f /data/adb/box/run/manager-suspended.json ] || exit 0
+scripts_dir="${0%/*}"
 export PATH="/data/adb/magisk:/data/adb/ksu/bin:/data/adb/ap/bin:$PATH:/system/bin"
+. "$scripts_dir/box.policy" || exit 1
+. "$scripts_dir/box.network" || exit 1
+box_policy_module_enabled || exit 0
+network_read && [ "$saved_pid" = "$(box_policy_pid)" ] || exit 0
 
-# ex: 7.1.1
-buildVersion=$(getprop ro.build.version.release)
-minBuildVersion="11"
-IPV="iptables" # Default
-IP6V="ip6tables" # Default
-# ex: 7.1.1 -> 7
-buildVersionMajor=${buildVersion%%.*}
-if [ "$buildVersionMajor" -ge "$minBuildVersion" ]; then
-  IPV="iptables -w 100"
-  IP6V="ip6tables -w 100"
+# Only the daemon calls "apply", serializing changes with starts and stops.
+# Re-read applied state there: the original core may no longer be running.
+if [ "$1" != apply ]; then
+  if [ "$network_mode" != tun ]; then
+    exec "$scripts_dir/box.api" network-change
+  fi
+  [ "$bin_name" = clash ] || exit 0
+  # Many close/rename events precede a single default network change.
+  event="$box_run/ctwap-event"
+  echo "$$" > "$event" || exit 1
+  (
+    sleep 2
+    [ "$(cat "$event")" = "$$" ] || exit 0
+    box_policy_module_enabled && [ "$saved_pid" = "$(box_policy_pid)" ] || exit 0
+    "$scripts_dir/box.api" network-change
+  ) </dev/null >> "$box_run/net.log" 2>&1 &
+  exit 0
 fi
 
-iptables="${IPV}"
-ip6tables="${IP6V}"
-logs="/data/adb/box/run"
+if [ "$network_mode" = tun ]; then
+  if network_forwarding_disabled; then
+    "$scripts_dir/box.iptables" repair-forwarding >> "$box_run/net.log" 2>&1 || :
+  fi
+  [ "$bin_name" = clash ] || exit 0
+  exec sh "$scripts_dir/ctwap-dns.sh" >> "$box_run/ctwap-dns.log" 2>&1
+fi
 
-rules_add() {
-  date > "${logs}/net.log"
-  iptables -t mangle -F LOCAL_IP_V4
-  ip -4 a | busybox awk '/inet/ {print $2}' | grep -vE "^127.0.0.1" | while read -r local_ipv4 ; do
-    ${iptables} -t mangle -A LOCAL_IP_V4 -d $local_ipv4 -j ACCEPT
-    rv1=$?
-    ${iptables} -t nat -A LOCAL_IP_V4 -d $local_ipv4 -j ACCEPT
-    rv2=$?
-    ( [ $rv1 = "0" ] || [ $rv2 = "0" ] ) && echo "[Info]: local ip is $local_ipv4, anti-loopback rule has been inserted" >> ${logs}/net.log 2>&1
-  done
-
-  ip6tables -t mangle -F LOCAL_IP_V6
-  ip -6 a | busybox awk '/inet6/ {print $2}' | grep -vE "^fe80|^::1|^fd00" | while read -r local_ipv6 ; do
-    ${ip6tables} -t mangle -A LOCAL_IP_V6 -d $local_ipv6 -j ACCEPT
-    [ $? = "0" ] && echo "[Info]: local ip is $local_ipv6, anti-loopback rule has been inserted" >> ${logs}/net.log 2>&1
+# Refresh just the chains installed for this mode, once per address change.
+refresh_local() {
+  local ipt=$1 table=$2 version=$3 chain="BOX_LOCAL_IP_V$3"
+  "$ipt" -t "$table" -F "$chain" || return 1
+  ip "-$version" addr show | box_policy_awk '
+    $1 == "inet" && $2 !~ /^127\./ {print $2}
+    $1 == "inet6" && $2 !~ /^(fe80|::1|fd00)/ {print $2}' |
+  while read -r local_ip; do
+    "$ipt" -t "$table" -A "$chain" -d "$local_ip" -j ACCEPT || return 1
+    echo "Updated $chain ($table): $local_ip"
   done
 }
 
-rules_add
+{
+  date
+  if network_forwarding_disabled; then
+    "$scripts_dir/box.iptables" repair-forwarding || :
+  fi
+  case "$network_mode" in
+    tproxy|enhance)
+      refresh_local iptables mangle 4
+      if [ "$ipv6" = true ]; then refresh_local ip6tables mangle 6; fi
+      ;;
+  esac
+  case "$network_mode" in
+    mixed|redirect|enhance) refresh_local iptables nat 4 ;;
+  esac
+} > "$box_run/net.log" 2>&1

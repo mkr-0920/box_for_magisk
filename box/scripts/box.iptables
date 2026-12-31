@@ -1,12 +1,48 @@
 #!/system/bin/sh
-# Validate settings.ini
-if ! /system/bin/sh -n /data/adb/box/settings.ini 2>"/data/adb/box/run/settings_err.log"; then
-  echo "Err: settings.ini contains a syntax error" | tee -a "/data/adb/box/run/settings_err.log"
-  exit 1
-fi
-
 scripts_dir="${0%/*}"
-source /data/adb/box/settings.ini
+export PATH="/data/adb/magisk:/data/adb/ksu/bin:/data/adb/ap/bin:$PATH:/system/bin"
+. "$scripts_dir/box.policy" || exit 1
+. "$scripts_dir/box.network" || exit 1
+acquire_network_lock() {
+  lock="$box_run/network.lock.$net_boot"
+  tries=0
+  until mkdir "$lock" 2>/dev/null; do
+    tries=$((tries+1))
+    if [ "$tries" -ge 50 ]; then
+      echo "Another network change is in progress" >&2
+      return 1
+    fi
+    sleep 0.2
+  done
+  trap 'rmdir "$lock" 2>/dev/null' EXIT
+  trap 'exit 1' HUP INT TERM
+}
+
+case "$1" in
+  check)
+    network_check || exit $?
+    echo "OK: $bin_name PID $saved_pid, $network_mode, interface $tun_device, route table $tun_table"
+    exit 0
+    ;;
+  repair-forwarding)
+    acquire_network_lock || exit 1
+    network_repair_forwarding
+    exit $?
+    ;;
+  enable|renew|disable) ;;
+  help|-h|--help|"") echo "Usage: $0 {enable|disable|renew|check|repair-forwarding}"; exit 0 ;;
+  *) echo "$0: '$1' not found"; exit 1 ;;
+esac
+
+# No settings.ini on check or disable. It writes defaults when sourced, and
+# may no longer describe the rules or even be valid at cleanup time.
+if [ "$1" != disable ]; then
+  if ! /system/bin/sh -n /data/adb/box/settings.ini 2>"$box_run/settings_err.log"; then
+    echo "Err: settings.ini contains a syntax error"
+    exit 1
+  fi
+  . /data/adb/box/settings.ini
+fi
 
 fwmark="16777216/16777216"
 table="2024"
@@ -28,55 +64,70 @@ if [ "$buildVersionMajor" -ge "$minBuildVersion" ]; then
   IP6V="ip6tables -w 100"
 fi
 
-case "${bin_name}" in
-  "clash")
-    clash_mode=$(busybox awk '!/^ *#/ && /mode: / { print $2;found=1; exit } END{ if(!found) print "rules" }' "${clash_config}" 2>/dev/null)
-
-    clash_enhanced_mode=$(busybox awk '!/^ *#/ && /enhanced-mode: / { print $2;found=1; exit } END{ if(!found) print "fake-ip" }' "${clash_config}" 2>/dev/null)
-
-    fake_ip_range=$(busybox awk '!/^ *#/ && /fake-ip-range:/ { print $2; found=1; exit } END { if (!found) print "198.18.0.1/16" }' "${clash_config}" 2>/dev/null)
-
-    clash_dns_port=$(sed -n '/^dns:/,/^[^ ]/p' "${clash_config}" | grep -E '^[^#]*listen:.*:[0-9]+' | grep -Eo '[0-9]+' | tail -n 1)
-    clash_dns_port=${clash_dns_port:-1053}
-
-    if [[ "${network_mode}" == @(mixed|tun) ]]; then
-      tun_device=$(busybox awk '!/^ *#/ && /device: / { print $2;found=1; exit } END{ if(!found) print "meta" }' "${clash_config}" 2>/dev/null)
-    fi
-    ;;
-  "sing-box")
-    if [[ "${network_mode}" == @(mixed|tun) ]]; then
-      tun_device=$(find "${box_dir}/sing-box/" -maxdepth 1 -type f -name "*.json" -exec busybox grep -oE '"interface_name": "[^"]*' {} + | busybox awk -F'"' '{print $4}' 2>/dev/null | head -n 1)
-
-      if [ -z "$tun_device" ]; then
-        tun_device="tun0"
+read_config() {
+  tun_device=-
+  tun_table=-
+  case "$bin_name" in
+    "clash")
+      if [ "${xclash_option:-mihomo}" = mihomo ]; then
+        clash_config="$box_dir/clash/.box-runtime.yaml"
+        [ -s "$clash_config" ] || return 1
       fi
-    fi
+      clash_mode=$(busybox awk '!/^ *#/ && /mode: / { print $2;found=1; exit } END{ if(!found) print "rules" }' "${clash_config}" 2>/dev/null)
 
-    fake_ip_range=$(find ${box_dir}/sing-box/ -maxdepth 1 -type f -name "*.json" -exec busybox awk -F'"' '/inet4_range/ {print $4}' {} +)
-    fake_ip6_range=$(find ${box_dir}/sing-box/ -maxdepth 1 -type f -name "*.json" -exec busybox awk -F'"' '/inet6_range/ {print $4}' {} +)
-    ;;
-  "hysteria")
-    case "${network_mode}" in
-      redirect|tproxy|enhance)
-        true # do nothing
-        ;;
-      *)
+      clash_enhanced_mode=$(busybox awk '!/^ *#/ && /enhanced-mode: / { print $2;found=1; exit } END{ if(!found) print "fake-ip" }' "${clash_config}" 2>/dev/null)
+
+      fake_ip_range=$(busybox awk '!/^ *#/ && /fake-ip-range:/ { print $2; found=1; exit } END { if (!found) print "198.18.0.1/16" }' "${clash_config}" 2>/dev/null)
+
+      clash_dns_port=$(sed -n '/^dns:/,/^[^ ]/p' "${clash_config}" | grep -E '^[^#]*listen:.*:[0-9]+' | grep -Eo '[0-9]+' | tail -n 1)
+      clash_dns_port=${clash_dns_port:-1053}
+
+      if [[ "${network_mode}" == @(mixed|tun) ]]; then
+        if [ "${xclash_option:-mihomo}" = mihomo ]; then
+          local tun_info
+          tun_info=$(mihomo_tun "$clash_config") || return 1
+          read -r tun_device tun_table <<< "$tun_info"
+        else
+          tun_device=$(busybox awk '!/^ *#/ && /device: / { print $2;found=1; exit } END{ if(!found) print "meta" }' "${clash_config}" 2>/dev/null)
+        fi
+      fi
+      ;;
+    "sing-box")
+      if [[ "${network_mode}" == @(mixed|tun) ]]; then
+        tun_device=$(find "${box_dir}/sing-box/" -maxdepth 1 -type f -name "*.json" -exec busybox grep -oE '"interface_name": "[^"]*' {} + | busybox awk -F'"' '{print $4}' 2>/dev/null | head -n 1)
+
+        if [ -z "$tun_device" ]; then
+          tun_device="tun0"
+        fi
+      fi
+
+      fake_ip_range=$(find ${box_dir}/sing-box/ -maxdepth 1 -type f -name "*.json" -exec busybox awk -F'"' '/inet4_range/ {print $4}' {} +)
+      fake_ip6_range=$(find ${box_dir}/sing-box/ -maxdepth 1 -type f -name "*.json" -exec busybox awk -F'"' '/inet6_range/ {print $4}' {} +)
+      ;;
+    "hysteria")
+      case "${network_mode}" in
+        redirect|tproxy|enhance)
+          true # do nothing
+          ;;
+        *)
+          log Warning "$bin_name does not support network_mode: $network_mode, return to TProxy"
+          network_mode=tproxy
+          ;;
+      esac
+      ;;
+    "xray" | "v2fly")
+      if [[ "${network_mode}" != "tproxy" ]]; then
         log Warning "$bin_name does not support network_mode: $network_mode, return to TProxy"
-        sed -i 's/\(network_mode=\)\"[^\"]*\"/\1"tproxy"/g' ${settings}
-        ;;
-    esac
-    ;;
-  "xray" | "v2fly")
-    if [[ "${network_mode}" != "tproxy" ]]; then
-      log Warning "$bin_name does not support network_mode: $network_mode, return to TProxy"
-      sed -i 's/\(network_mode=\)\"[^\"]*\"/\1"tproxy"/g' ${settings}
-    fi
-    ;;
-  *)
-    log Error "<${bin_name}> unknown binary."
-    exit 1
-    ;;
-esac
+        network_mode=tproxy
+      fi
+      ;;
+    *)
+      log Error "<${bin_name}> unknown binary."
+      return 1
+      ;;
+  esac
+  return 0
+}
 
 box_etc() {
   case "${bin_name}" in
@@ -88,8 +139,8 @@ box_etc() {
         log Debug "fake-ip-range: ${fake_ip_range}, ${fake_ip6_range}"
       fi
       ;;
-    *) 
-      true 
+    *)
+      true
       ;;
   esac
   if [[ "${network_mode}" == @(mixed|tun) ]]; then
@@ -97,26 +148,8 @@ box_etc() {
   fi
 }
 
-bin_alive() {
-  local PID=$(<"${box_pid}" 2>/dev/null)
-  if ! kill -0 "$PID" >/dev/null; then
-    log Error "$(<"${box_run}/${bin_name}.log")"
-    log Error "${bin_name} service is not running."
-    log Error "please check ${bin_name}.log for more information."
-    log Error "killing stale pid $PID"
-    for bin in "${bin_list[@]}"; do
-      killall -15 "${bin}" >/dev/null 2>&1 || busybox pkill -15 "${bin}" >/dev/null 2>&1
-    done
-    cleanup_iptables
-    [ -f "${box_pid}" ] && rm -f "${box_pid}"
-    return 1
-  else
-    return 0
-  fi
-}
-
 find_packages_uid() {
-  echo -n "" > "${uid_list}"
+  : > "$uid_list" || return 1
 
   for package in "${packages_list[@]}"; do
     if [[ "$package" == *:* ]]; then
@@ -127,56 +160,57 @@ find_packages_uid() {
       pkg="$package"
     fi
 
-    appid="$(busybox awk -v p="$pkg" '$1 == p {print $2}' "$system_packages_file")"
+    appid="$(busybox awk -v p="$pkg" '$1 == p {print $2}' "$system_packages_file")" || return 1
 
     if [[ -n "$appid" ]]; then
       uid=$((user * 100000 + appid))
-      echo "$uid" >> "${uid_list}"
+      echo "$uid" >> "$uid_list" || return 1
     fi
   done
 }
 
 probe_user_group() {
-  if PID=$(busybox pidof ${bin_name}) ; then
-    box_user=$(stat -c %U /proc/$PID)
-    box_group=$(stat -c %G /proc/$PID)
-    return 0
-  else
-    IFS=':' read -r box_user box_group <<< "${box_user_group}"
-    return 1
-  fi
+  saved_pid=$(box_policy_pid) || return 1
+  box_user=$(stat -c %u "/proc/$saved_pid") || return 1
+  box_group=$(stat -c %g "/proc/$saved_pid") || return 1
 }
 
-disable_ipv6() {
-  sysctl -w net.ipv4.ip_forward=1
-  sysctl -w net.ipv6.conf.all.forwarding=0
+# The state file is saved before the first write. Store only values we change.
+set_net() {
+  local path="/proc/sys/net/$1" previous
+  previous=$(cat "$path") || return 1
+  [ "$previous" != "$2" ] || return 0
+  echo "$path $previous" >> "$net_state" || return 1
+  echo "$2" > "$path"
+}
 
-  sysctl -w net.ipv6.conf.all.accept_ra=0
-  sysctl -w net.ipv6.conf.wlan0.accept_ra=0
-  sysctl -w net.ipv6.conf.all.disable_ipv6=1
-  sysctl -w net.ipv6.conf.default.disable_ipv6=1
-  sysctl -w net.ipv6.conf.wlan0.disable_ipv6=1
+setup_network() {
+  set_net ipv4/ip_forward 1 || return 1
+  if [ "$network_mode" = tun ] || [ "$network_mode" = mixed ]; then
+    set_net ipv4/conf/default/rp_filter 2 && set_net ipv4/conf/all/rp_filter 2 || return 1
+  fi
 
-  # add: block Askes ipv6 completely
-  ip -6 rule add unreachable pref "${pref}"
-} >/dev/null 2>&1
-
-ipv6_enable() {
-  sysctl -w net.ipv4.ip_forward=1
-  sysctl -w net.ipv6.conf.all.forwarding=1
-
-  sysctl -w net.ipv6.conf.all.accept_ra=2
-  sysctl -w net.ipv6.conf.wlan0.accept_ra=2
-  sysctl -w net.ipv6.conf.all.disable_ipv6=0
-  sysctl -w net.ipv6.conf.default.disable_ipv6=0
-  sysctl -w net.ipv6.conf.wlan0.disable_ipv6=0
-
-  # del: block Askes ipv6 completely
-  ip -6 rule del unreachable pref "${pref}"
-
-  # add: blocks all outgoing IPv6 traffic using the UDP protocol to port 53, effectively preventing DNS queries over IPv6.
-  $IP6V -A OUTPUT -p udp --destination-port 53 -j DROP
-} >/dev/null 2>&1
+  # Do not toggle all.disable_ipv6: this destroys per-interface addresses
+  # (including on rmnet*). A temporary policy rule is enough to block IPv6.
+  if [ ! -d /proc/sys/net/ipv6 ]; then
+    [ "$ipv6" != true ]
+    return $?
+  fi
+  if [ "$ipv6" = true ]; then
+    set_net ipv6/conf/all/forwarding 1 && set_net ipv6/conf/all/accept_ra 2 || return 1
+    if [ -d /proc/sys/net/ipv6/conf/wlan0 ]; then
+      set_net ipv6/conf/wlan0/accept_ra 2 || return 1
+    fi
+    $IP6V -N BOX_DNS6 &&
+      $IP6V -A BOX_DNS6 -p udp --dport 53 -j DROP &&
+      $IP6V -A OUTPUT -j BOX_DNS6 || return 1
+  else
+    if ! ip -6 rule show | grep -Eq "^${pref}:[[:space:]]+from all unreachable"; then
+      ip -6 rule add unreachable pref "$pref" || return 1
+      echo "unreachable $pref" >> "$net_state" || return 1
+    fi
+  fi
+}
 
 intranet=(
   0.0.0.0/8
@@ -217,75 +251,57 @@ intranet6=(
 )
 intranet6+=($(ip -6 a | busybox awk '/inet6/ {print $2}' | busybox grep -vE "^fe80|^::1|^fd00"))
 
-probe_tun_device() {
-  busybox ifconfig | grep -q "${tun_device}" || return 1
+start_forward() {
+  $iptables -N BOX_TUN &&
+    $iptables -A BOX_TUN -i "$tun_device" -j ACCEPT &&
+    $iptables -A BOX_TUN -o "$tun_device" -j ACCEPT &&
+    $iptables -I FORWARD -j BOX_TUN
 }
-
-forward() {
-  local action=$1
-
-  # ${iptables} -t nat ${action} POSTROUTING -o ${tun_device} -j MASQUERADE
-  ${iptables} "${action}" FORWARD -i "${tun_device}" -j ACCEPT
-  ${iptables} "${action}" FORWARD -o "${tun_device}" -j ACCEPT
-
-  sysctl -w net.ipv4.ip_forward=1
-  sysctl -w net.ipv4.conf.default.rp_filter=2
-  sysctl -w net.ipv4.conf.all.rp_filter=2
-
-} >/dev/null 2>&1
 
 start_redirect() {
   if [ "${iptables}" = "$IPV" ]; then
-    ${iptables} -t nat -N BOX_EXTERNAL
-    ${iptables} -t nat -F BOX_EXTERNAL
-    ${iptables} -t nat -N BOX_LOCAL
-    ${iptables} -t nat -F BOX_LOCAL
+    ${iptables} -t nat -N BOX_EXTERNAL || return 1
+    ${iptables} -t nat -F BOX_EXTERNAL || return 1
+    ${iptables} -t nat -N BOX_LOCAL || return 1
+    ${iptables} -t nat -F BOX_LOCAL || return 1
   fi
 
   if [ "${iptables}" = "$IPV" ]; then
     if [ "${bin_name}" = "clash" ]; then
-      ${iptables} -t nat -A BOX_EXTERNAL -p udp --dport 53 -j REDIRECT --to-ports "${clash_dns_port}"
-      ${iptables} -t nat -A BOX_LOCAL -p udp --dport 53 -j REDIRECT --to-ports "${clash_dns_port}"
+      ${iptables} -t nat -A BOX_EXTERNAL -p udp --dport 53 -j REDIRECT --to-ports "${clash_dns_port}" || return 1
+      ${iptables} -t nat -A BOX_LOCAL -p udp --dport 53 -j REDIRECT --to-ports "${clash_dns_port}" || return 1
     # else
       #  Other types of inbound should be added here to receive DNS traffic instead of sniffing
       # ${iptables} -t nat -A BOX_EXTERNAL -p udp --dport 53 -j REDIRECT --to-ports "${redir_port}"
       # ${iptables} -t nat -A BOX_LOCAL -p udp --dport 53 -j REDIRECT --to-ports "${redir_port}"
     fi
 
-    # Fix ICMP (ping). This does not guarantee that the ping result is valid. Just that it returns a result
-    # if [[ "${bin_name}" == @(clash|sing-box) ]]; then
-      # if [ -n "${fake_ip_range}" ]; then
-        # ${iptables} -t nat -A BOX_EXTERNAL -d "${fake_ip_range}" -p icmp -j DNAT --to-destination 127.0.0.1
-        # ${iptables} -t nat -A BOX_LOCAL -d "${fake_ip_range}" -p icmp -j DNAT --to-destination 127.0.0.1
-      # fi
-    # fi
+    ${iptables} -t nat -N BOX_LOCAL_IP_V4 || return 1
+    ${iptables} -t nat -F BOX_LOCAL_IP_V4 || return 1
 
-    ${iptables} -t nat -N LOCAL_IP_V4
-    ${iptables} -t nat -F LOCAL_IP_V4
-    
     for subnet in ${intranet[@]} ; do
-      ${iptables} -t nat -A BOX_EXTERNAL -d ${subnet} -j RETURN
-      ${iptables} -t nat -A BOX_LOCAL -d ${subnet} -j RETURN
+      ${iptables} -t nat -A BOX_EXTERNAL -d ${subnet} -j RETURN || return 1
+      ${iptables} -t nat -A BOX_LOCAL -d ${subnet} -j RETURN || return 1
     done
-    
-    ${iptables} -t nat -A BOX_EXTERNAL -j LOCAL_IP_V4
-    ${iptables} -t nat -A BOX_LOCAL -j LOCAL_IP_V4
 
-    ${iptables} -t nat -A BOX_EXTERNAL -p tcp -i lo -j REDIRECT --to-ports "${redir_port}"
+    ${iptables} -t nat -A BOX_EXTERNAL -j BOX_LOCAL_IP_V4 || return 1
+    ${iptables} -t nat -A BOX_LOCAL -j BOX_LOCAL_IP_V4 || return 1
+
+    ${iptables} -t nat -A BOX_EXTERNAL -p tcp -i lo -j REDIRECT --to-ports "${redir_port}" || return 1
 
     if [ "${ap_list}" != "" ]; then
       for ap in "${ap_list[@]}"; do
-        ${iptables} -t nat -A BOX_EXTERNAL -p tcp -i "${ap}" -j REDIRECT --to-ports "${redir_port}"
+        ${iptables} -t nat -A BOX_EXTERNAL -p tcp -i "${ap}" -j REDIRECT --to-ports "${redir_port}" || return 1
       done
         [ ${network_mode} = "enhance" ] || log Info "${ap_list[*]} transparent proxy."
     fi
 
-    ${iptables} -t nat -I PREROUTING -j BOX_EXTERNAL
-    ${iptables} -t nat -I BOX_LOCAL -m owner --uid-owner "${box_user}" --gid-owner "${box_group}" -j RETURN
+    ${iptables} -t nat -I PREROUTING -j BOX_EXTERNAL || return 1
+    ${iptables} -t nat -I BOX_LOCAL -m owner --uid-owner "${box_user}" --gid-owner "${box_group}" -j RETURN || return 1
 
     if [ "${ignore_out_list}" != "" ]; then
       for ignore in "${ignore_out_list[@]}"; do
-        ${iptables} -t nat -A BOX_LOCAL -o "${ignore}" -j RETURN
+        ${iptables} -t nat -A BOX_LOCAL -o "${ignore}" -j RETURN || return 1
       done
       [ ${network_mode} = "enhance" ] || log Info "${ignore_out_list[*]} ignore transparent proxy."
     fi
@@ -295,19 +311,19 @@ start_redirect() {
     case "${proxy_mode}" in
       blacklist|black)
         if [ -z "$(cat "${uid_list[@]}")" ] ; then
-          ${iptables} -t nat -A BOX_LOCAL -p tcp -j REDIRECT --to-ports "${redir_port}"
+          ${iptables} -t nat -A BOX_LOCAL -p tcp -j REDIRECT --to-ports "${redir_port}" || return 1
           [ ${network_mode} = "enhance" ] || log Info "Transparent proxy for all apps."
         else
           while read -r appid; do
-            ${iptables} -t nat -A BOX_LOCAL -m owner --uid-owner "${appid}" -j RETURN
+            ${iptables} -t nat -A BOX_LOCAL -m owner --uid-owner "${appid}" -j RETURN || return 1
           done < "${uid_list[@]}"
-          ${iptables} -t nat -A BOX_LOCAL -p tcp -j REDIRECT --to-ports "${redir_port}"
+          ${iptables} -t nat -A BOX_LOCAL -p tcp -j REDIRECT --to-ports "${redir_port}" || return 1
           [ ${network_mode} = "enhance" ] || log Info "proxy mode: ${proxy_mode} (${packages_list[*]}) no transparent proxy."
         fi
 
         if [ "${gid_list}" != "" ] ; then
           for gid in ${gid_list[@]} ; do
-            ${iptables} -t nat -A BOX_LOCAL -m owner --gid-owner ${gid} -j RETURN
+            ${iptables} -t nat -A BOX_LOCAL -m owner --gid-owner ${gid} -j RETURN || return 1
           done
           [ ${network_mode} = "enhance" ] || {
             [ "${iptables}" = "$IPV" ] &&  log Info "proxy mode: ${proxy_mode}, GID (${gid_list[*]}) no transparent proxy."
@@ -315,42 +331,40 @@ start_redirect() {
         fi
         ;;
       whitelist|white)
-        if [ -z "$(cat "${uid_list[@]}")" ] ; then
-          ${iptables} -t nat -A BOX_LOCAL -p tcp -j REDIRECT --to-ports "${redir_port}"
-          [ ${network_mode} = "enhance" ] || log Info "Transparent proxy for all apps."
-        else
+        if [ -s "$uid_list" ]; then
           while read -r appid; do
-            ${iptables} -t nat -A BOX_LOCAL -p tcp -m owner --uid-owner "${appid}" -j REDIRECT --to-ports "${redir_port}"
+            ${iptables} -t nat -A BOX_LOCAL -p tcp -m owner --uid-owner "${appid}" -j REDIRECT --to-ports "${redir_port}" || return 1
           done < "${uid_list[@]}"
-          ${iptables} -t nat -A BOX_LOCAL -p tcp -m owner --uid-owner 0 -j REDIRECT --to-ports "${redir_port}"
-          ${iptables} -t nat -A BOX_LOCAL -p tcp -m owner --uid-owner 1052 -j REDIRECT --to-ports "${redir_port}"
+          ${iptables} -t nat -A BOX_LOCAL -p tcp -m owner --uid-owner 0 -j REDIRECT --to-ports "${redir_port}" || return 1
+          ${iptables} -t nat -A BOX_LOCAL -p tcp -m owner --uid-owner 1052 -j REDIRECT --to-ports "${redir_port}" || return 1
           [ ${network_mode} = "enhance" ] || log Info "proxy mode: ${proxy_mode} (${packages_list[*]}) transparent proxy."
         fi
 
         if [ "${gid_list}" != "" ] ; then
           for gid in ${gid_list[@]} ; do
-            ${iptables} -t nat -A BOX_LOCAL -p tcp -m owner --gid-owner ${gid} -j REDIRECT --to-ports ${redir_port}
+            ${iptables} -t nat -A BOX_LOCAL -p tcp -m owner --gid-owner ${gid} -j REDIRECT --to-ports ${redir_port} || return 1
           done
           [ ${network_mode} = "enhance" ] || [ "${iptables}" = "$IPV" ] && log Info "proxy mode: ${proxy_mode}, GID (${gid_list[*]}) transparent proxy."
         fi
         ;;
       *)
         log Warning "proxy mode: ${proxy_mode} < error."
-        ${iptables} -t nat -A BOX_LOCAL -p tcp -j REDIRECT --to-ports "${redir_port}"
+        ${iptables} -t nat -A BOX_LOCAL -p tcp -j REDIRECT --to-ports "${redir_port}" || return 1
         [ ${network_mode} = "enhance" ] || log Info "Transparent proxy for all apps."
         ;;
     esac
   fi
 
   if [ "${iptables}" = "$IPV" ]; then
-    ${iptables} -t nat -I OUTPUT -j BOX_LOCAL
+    ${iptables} -t nat -I OUTPUT -j BOX_LOCAL || return 1
   fi
 
   if [ "${iptables}" = "$IPV" ]; then
-    ${iptables} -A OUTPUT -d 127.0.0.1 -p tcp -m owner --uid-owner "${box_user}" --gid-owner "${box_group}" -m tcp --dport "${redir_port}" -j REJECT
+    ${iptables} -A OUTPUT -d 127.0.0.1 -p tcp -m owner --uid-owner "${box_user}" --gid-owner "${box_group}" -m tcp --dport "${redir_port}" -j REJECT || return 1
   else
-    ${iptables} -A OUTPUT -d ::1 -p tcp -m owner --uid-owner "${box_user}" --gid-owner "${box_group}" -m tcp --dport "${redir_port}" -j REJECT
+    ${iptables} -A OUTPUT -d ::1 -p tcp -m owner --uid-owner "${box_user}" --gid-owner "${box_group}" -m tcp --dport "${redir_port}" -j REJECT || return 1
   fi
+  return 0
 }
 
 stop_redirect() {
@@ -361,10 +375,10 @@ stop_redirect() {
 
   if [ "${iptables}" = "$IPV" ]; then
     ${iptables} -D OUTPUT -d 127.0.0.1 -p tcp -m owner --uid-owner "${box_user}" --gid-owner "${box_group}" -m tcp --dport "${redir_port}" -j REJECT
-    ${iptables} -D OUTPUT -d 127.0.0.1 -p tcp -m owner --uid-owner 0:3005 -m tcp --dport "${redir_port}" -j REJECT
+
   else
     ${iptables} -D OUTPUT -d ::1 -p tcp -m owner --uid-owner "${box_user}" --gid-owner "${box_group}" -m tcp --dport "${redir_port}" -j REJECT
-    ${iptables} -D OUTPUT -d ::1 -p tcp -m owner --uid-owner 0:3005 -m tcp --dport "${redir_port}" -j REJECT
+
   fi
 
   if [ "${iptables}" = "$IPV" ]; then
@@ -374,22 +388,26 @@ stop_redirect() {
     ${iptables} -t nat -X BOX_EXTERNAL
     ${iptables} -t nat -F BOX_LOCAL
     ${iptables} -t nat -X BOX_LOCAL
-    ${iptables} -t nat -F LOCAL_IP_V4
-    ${iptables} -t nat -X LOCAL_IP_V4
+    ${iptables} -t nat -F BOX_LOCAL_IP_V4
+    ${iptables} -t nat -X BOX_LOCAL_IP_V4
   fi
 }
 
 start_tproxy() {
   if [ "${iptables}" = "$IPV" ]; then
-    ip rule add fwmark "${fwmark}" table "${table}" pref "${pref}"
-    ip route add local default dev lo table "${table}"
+    ip rule add fwmark "${fwmark}" table "${table}" pref "${pref}" || return 1
+    echo "rule 4" >> "$net_state" || return 1
+    ip route add local default dev lo table "${table}" || return 1
+    echo "route 4" >> "$net_state" || return 1
   else
-    ip -6 rule add fwmark "${fwmark}" table "${table}" pref "${pref}"
-    ip -6 route add local default dev lo table "${table}"
+    ip -6 rule add fwmark "${fwmark}" table "${table}" pref "${pref}" || return 1
+    echo "rule 6" >> "$net_state" || return 1
+    ip -6 route add local default dev lo table "${table}" || return 1
+    echo "route 6" >> "$net_state" || return 1
   fi
 
-  ${iptables} -t mangle -N BOX_EXTERNAL >/dev/null 2>&1
-  ${iptables} -t mangle -F BOX_EXTERNAL >/dev/null 2>&1
+  ${iptables} -t mangle -N BOX_EXTERNAL >/dev/null 2>&1 || return 1
+  ${iptables} -t mangle -F BOX_EXTERNAL >/dev/null 2>&1 || return 1
 
   # ${iptables} -t mangle -A BOX_EXTERNAL -m mark --mark ${routing_mark} -j RETURN
 
@@ -398,153 +416,143 @@ start_tproxy() {
   # ${iptables} -t mangle -I BOX_EXTERNAL -i ccmni+ -j RETURN
 
   if [ "${clash_dns_forward}" = "enable" ] && [[ "${bin_name}" == @(clash|hysteria) ]] ; then
-      [ ${network_mode} = "enhance" ] || ${iptables} -t mangle -A BOX_EXTERNAL -p tcp --dport 53 -j RETURN
-      ${iptables} -t mangle -A BOX_EXTERNAL -p udp --dport 53 -j RETURN
+      [ ${network_mode} = "enhance" ] || ${iptables} -t mangle -A BOX_EXTERNAL -p tcp --dport 53 -j RETURN || return 1
+      ${iptables} -t mangle -A BOX_EXTERNAL -p udp --dport 53 -j RETURN || return 1
   else
-      [ ${network_mode} = "enhance" ] || ${iptables} -t mangle -A BOX_EXTERNAL -p tcp --dport 53 -j TPROXY --on-port ${tproxy_port} --tproxy-mark ${fwmark}
-      ${iptables} -t mangle -A BOX_EXTERNAL -p udp --dport 53 -j TPROXY --on-port ${tproxy_port} --tproxy-mark ${fwmark}
+      [ ${network_mode} = "enhance" ] || ${iptables} -t mangle -A BOX_EXTERNAL -p tcp --dport 53 -j TPROXY --on-port ${tproxy_port} --tproxy-mark ${fwmark} || return 1
+      ${iptables} -t mangle -A BOX_EXTERNAL -p udp --dport 53 -j TPROXY --on-port ${tproxy_port} --tproxy-mark ${fwmark} || return 1
   fi
-
-  # Skip traffic already handled by TProxy
-  # If the interface of the default route has a public IPv4 or IPv6 address assigned by the ISP, omitting these rules will result in abnormal proxy behavior for local traffic'
-  # [ ${network_mode} = "enhance" ] || ${iptables} -t mangle -A BOX_EXTERNAL -p tcp -m socket --transparent -j MARK --set-xmark ${fwmark}
-  # ${iptables} -t mangle -A BOX_EXTERNAL -p udp -m socket --transparent -j MARK --set-xmark ${fwmark}
-  # ${iptables} -t mangle -A BOX_EXTERNAL -m socket -j RETURN
 
   # Bypass intranet, run `su -c 'zcat /proc/config.gz | grep -i addrtype'` to check compatibility
   # ${iptables} -t mangle -A BOX_EXTERNAL -m addrtype --dst-type LOCAL -j RETURN
   if [ "${iptables}" = "$IPV" ]; then
     for subnet in ${intranet[@]} ; do
-      ${iptables} -t mangle -A BOX_EXTERNAL -d ${subnet} -j RETURN
+      ${iptables} -t mangle -A BOX_EXTERNAL -d ${subnet} -j RETURN || return 1
     done
-    ${iptables} -t mangle -N LOCAL_IP_V4
-    ${iptables} -t mangle -F LOCAL_IP_V4
-    ${iptables} -t mangle -A BOX_EXTERNAL -j LOCAL_IP_V4
+    ${iptables} -t mangle -N BOX_LOCAL_IP_V4 || return 1
+    ${iptables} -t mangle -F BOX_LOCAL_IP_V4 || return 1
+    ${iptables} -t mangle -A BOX_EXTERNAL -j BOX_LOCAL_IP_V4 || return 1
   else
     for subnet6 in ${intranet6[@]} ; do
-      ${iptables} -t mangle -A BOX_EXTERNAL -d ${subnet6} -j RETURN
+      ${iptables} -t mangle -A BOX_EXTERNAL -d ${subnet6} -j RETURN || return 1
     done
-    ${iptables} -t mangle -N LOCAL_IP_V6
-    ${iptables} -t mangle -F LOCAL_IP_V6
-    ${iptables} -t mangle -A BOX_EXTERNAL -j LOCAL_IP_V6
+    ${iptables} -t mangle -N BOX_LOCAL_IP_V6 || return 1
+    ${iptables} -t mangle -F BOX_LOCAL_IP_V6 || return 1
+    ${iptables} -t mangle -A BOX_EXTERNAL -j BOX_LOCAL_IP_V6 || return 1
   fi
 
-  [ ${network_mode} = "enhance" ] || ${iptables} -t mangle -A BOX_EXTERNAL -p tcp -i lo -j TPROXY --on-port "${tproxy_port}" --tproxy-mark "${fwmark}"
-  ${iptables} -t mangle -A BOX_EXTERNAL -p udp -i lo -j TPROXY --on-port "${tproxy_port}" --tproxy-mark "${fwmark}"
+  [ ${network_mode} = "enhance" ] || ${iptables} -t mangle -A BOX_EXTERNAL -p tcp -i lo -j TPROXY --on-port "${tproxy_port}" --tproxy-mark "${fwmark}" || return 1
+  ${iptables} -t mangle -A BOX_EXTERNAL -p udp -i lo -j TPROXY --on-port "${tproxy_port}" --tproxy-mark "${fwmark}" || return 1
 
   # Allow ap interface, Notice: Old android device may only have one wlan interface. Some new android device have multiple wlan interface like wlan0(for internet), wlan1(for AP), loop through the access point list
   if [ "${ap_list}" != "" ]; then
     for ap in ${ap_list[@]} ; do
-      [ ${network_mode} = "enhance" ] || ${iptables} -t mangle -A BOX_EXTERNAL -p tcp -i "${ap}" -j TPROXY --on-port "${tproxy_port}" --tproxy-mark "${fwmark}"
-      ${iptables} -t mangle -A BOX_EXTERNAL -p udp -i "${ap}" -j TPROXY --on-port "${tproxy_port}" --tproxy-mark "${fwmark}"
+      [ ${network_mode} = "enhance" ] || ${iptables} -t mangle -A BOX_EXTERNAL -p tcp -i "${ap}" -j TPROXY --on-port "${tproxy_port}" --tproxy-mark "${fwmark}" || return 1
+      ${iptables} -t mangle -A BOX_EXTERNAL -p udp -i "${ap}" -j TPROXY --on-port "${tproxy_port}" --tproxy-mark "${fwmark}" || return 1
     done
     [ "${iptables}" = "$IPV" ] && log Info "${ap_list[*]} transparent proxy."
   fi
 
-  ${iptables} -t mangle -I PREROUTING -j BOX_EXTERNAL
-  ${iptables} -t mangle -N BOX_LOCAL
-  ${iptables} -t mangle -F BOX_LOCAL
+  ${iptables} -t mangle -I PREROUTING -j BOX_EXTERNAL || return 1
+  ${iptables} -t mangle -N BOX_LOCAL || return 1
+  ${iptables} -t mangle -F BOX_LOCAL || return 1
 
-  ${iptables} -t mangle -A BOX_LOCAL -m owner --uid-owner ${box_user} --gid-owner ${box_group} -j RETURN
+  ${iptables} -t mangle -A BOX_LOCAL -m owner --uid-owner ${box_user} --gid-owner ${box_group} -j RETURN || return 1
   # ${iptables} -t mangle -A BOX_LOCAL -m mark --mark ${routing_mark} -j RETURN
 
   if [ "${ignore_out_list}" != "" ]; then
     for ignore in ${ignore_out_list[@]} ; do
-      ${iptables} -t mangle -A BOX_LOCAL -o "${ignore}" -j RETURN
+      ${iptables} -t mangle -A BOX_LOCAL -o "${ignore}" -j RETURN || return 1
     done
     [ "${iptables}" = "$IPV" ] && log Info "${ignore_out_list[*]} ignore transparent proxy."
   fi
 
   if [ "${clash_dns_forward}" = "enable" ] && [[ "${bin_name}" == @(clash|hysteria) ]] ; then
-      [ ${network_mode} = "enhance" ] || ${iptables} -t mangle -A BOX_LOCAL -p tcp --dport 53 -j RETURN
-      ${iptables} -t mangle -A BOX_LOCAL -p udp --dport 53 -j RETURN
+      [ ${network_mode} = "enhance" ] || ${iptables} -t mangle -A BOX_LOCAL -p tcp --dport 53 -j RETURN || return 1
+      ${iptables} -t mangle -A BOX_LOCAL -p udp --dport 53 -j RETURN || return 1
   else
-      [ ${network_mode} = "enhance" ] || ${iptables} -t mangle -A BOX_LOCAL -p tcp --dport 53 -j MARK --set-xmark ${fwmark}
-      ${iptables} -t mangle -A BOX_LOCAL -p udp --dport 53 -j MARK --set-xmark ${fwmark}
+      [ ${network_mode} = "enhance" ] || ${iptables} -t mangle -A BOX_LOCAL -p tcp --dport 53 -j MARK --set-xmark ${fwmark} || return 1
+      ${iptables} -t mangle -A BOX_LOCAL -p udp --dport 53 -j MARK --set-xmark ${fwmark} || return 1
   fi
 
   if [ "${iptables}" = "$IPV" ]; then
     for subnet in ${intranet[@]} ; do
-      ${iptables} -t mangle -A BOX_LOCAL -d ${subnet} -j RETURN
+      ${iptables} -t mangle -A BOX_LOCAL -d ${subnet} -j RETURN || return 1
     done
-    ${iptables} -t mangle -A BOX_LOCAL -j LOCAL_IP_V4
+    ${iptables} -t mangle -A BOX_LOCAL -j BOX_LOCAL_IP_V4 || return 1
   else
     for subnet6 in ${intranet6[@]} ; do
-      ${iptables} -t mangle -A BOX_LOCAL -d ${subnet6} -j RETURN
+      ${iptables} -t mangle -A BOX_LOCAL -d ${subnet6} -j RETURN || return 1
     done
-    ${iptables} -t mangle -A BOX_LOCAL -j LOCAL_IP_V6
+    ${iptables} -t mangle -A BOX_LOCAL -j BOX_LOCAL_IP_V6 || return 1
   fi
 
   case "${proxy_mode}" in
     blacklist|black)
       if [ -z "$(cat "${uid_list[@]}")" ] ; then
-        [ ${network_mode} = "enhance" ] || ${iptables} -t mangle -A BOX_LOCAL -p tcp -j MARK --set-xmark "${fwmark}"
-        ${iptables} -t mangle -A BOX_LOCAL -p udp -j MARK --set-xmark "${fwmark}"
+        [ ${network_mode} = "enhance" ] || ${iptables} -t mangle -A BOX_LOCAL -p tcp -j MARK --set-xmark "${fwmark}" || return 1
+        ${iptables} -t mangle -A BOX_LOCAL -p udp -j MARK --set-xmark "${fwmark}" || return 1
         [ "${iptables}" = "$IPV" ] && log Info "transparent proxy for all apps."
       else
         # Bypassed apps must be exempted BEFORE the DNS hijack rules above,
         # otherwise their DNS is still tproxied into the core while TCP/UDP
         # goes direct (incomplete bypass: DNS leak / broken name resolution).
         while read -r appid; do
-          ${iptables} -t mangle -I BOX_LOCAL 2 -m owner --uid-owner "${appid}" -j RETURN
+          ${iptables} -t mangle -I BOX_LOCAL 2 -m owner --uid-owner "${appid}" -j RETURN || return 1
         done < "${uid_list[@]}"
-        [ ${network_mode} = "enhance" ] || ${iptables} -t mangle -A BOX_LOCAL -p tcp -j MARK --set-xmark "${fwmark}"
-        ${iptables} -t mangle -A BOX_LOCAL -p udp -j MARK --set-xmark "${fwmark}"
+        [ ${network_mode} = "enhance" ] || ${iptables} -t mangle -A BOX_LOCAL -p tcp -j MARK --set-xmark "${fwmark}" || return 1
+        ${iptables} -t mangle -A BOX_LOCAL -p udp -j MARK --set-xmark "${fwmark}" || return 1
         [ "${iptables}" = "$IPV" ] && log Info "proxy mode: ${proxy_mode} (${packages_list[*]}) no transparent proxy."
       fi
 
       if [ "${gid_list}" != "" ] ; then
         for gid in ${gid_list[@]} ; do
-          ${iptables} -t mangle -I BOX_LOCAL 2 -m owner --gid-owner ${gid} -j RETURN
+          ${iptables} -t mangle -I BOX_LOCAL 2 -m owner --gid-owner ${gid} -j RETURN || return 1
         done
         [ "${iptables}" = "$IPV" ] && log Info "proxy mode: ${proxy_mode}, GID (${gid_list[*]}) no transparent proxy."
       fi
       ;;
     whitelist|white)
-      if [ -z "$(cat "${uid_list[@]}")" ] ; then
-        [ ${network_mode} = "enhance" ] || ${iptables} -t mangle -A BOX_LOCAL -p tcp -j MARK --set-xmark "${fwmark}"
-        ${iptables} -t mangle -A BOX_LOCAL -p udp -j MARK --set-xmark "${fwmark}"
-        [ "${iptables}" = "$IPV" ] && log Info "transparent proxy for all apps."
-      else
+      if [ -s "$uid_list" ]; then
         while read -r appid; do
-          [ ${network_mode} = "enhance" ] || ${iptables} -t mangle -A BOX_LOCAL -p tcp -m owner --uid-owner "${appid}" -j MARK --set-xmark "${fwmark}"
-          ${iptables} -t mangle -A BOX_LOCAL -p udp -m owner --uid-owner "${appid}" -j MARK --set-xmark "${fwmark}"
+          [ ${network_mode} = "enhance" ] || ${iptables} -t mangle -A BOX_LOCAL -p tcp -m owner --uid-owner "${appid}" -j MARK --set-xmark "${fwmark}" || return 1
+          ${iptables} -t mangle -A BOX_LOCAL -p udp -m owner --uid-owner "${appid}" -j MARK --set-xmark "${fwmark}" || return 1
         done < "${uid_list[@]}"
-        [ ${network_mode} = "enhance" ] || ${iptables} -t mangle -A BOX_LOCAL -p tcp -m owner --uid-owner 0 -j MARK --set-xmark "${fwmark}"
-        ${iptables} -t mangle -A BOX_LOCAL -p udp -m owner --uid-owner 0 -j MARK --set-xmark "${fwmark}"
-        [ ${network_mode} = "enhance" ] || ${iptables} -t mangle -A BOX_LOCAL -p tcp -m owner --uid-owner 1052 -j MARK --set-xmark "${fwmark}"
-        ${iptables} -t mangle -A BOX_LOCAL -p udp -m owner --uid-owner 1052 -j MARK --set-xmark "${fwmark}"
+        [ ${network_mode} = "enhance" ] || ${iptables} -t mangle -A BOX_LOCAL -p tcp -m owner --uid-owner 0 -j MARK --set-xmark "${fwmark}" || return 1
+        ${iptables} -t mangle -A BOX_LOCAL -p udp -m owner --uid-owner 0 -j MARK --set-xmark "${fwmark}" || return 1
+        [ ${network_mode} = "enhance" ] || ${iptables} -t mangle -A BOX_LOCAL -p tcp -m owner --uid-owner 1052 -j MARK --set-xmark "${fwmark}" || return 1
+        ${iptables} -t mangle -A BOX_LOCAL -p udp -m owner --uid-owner 1052 -j MARK --set-xmark "${fwmark}" || return 1
         [ "${iptables}" = "$IPV" ] && log Info "proxy mode: ${proxy_mode} (${packages_list[*]}) transparent proxy."
       fi
 
       if [ "${gid_list}" != "" ] ; then
         for gid in ${gid_list[@]} ; do
-          [ ${network_mode} = "enhance" ] || ${iptables} -t mangle -A BOX_LOCAL -p tcp -m owner --gid-owner ${gid} -j MARK --set-xmark "${fwmark}"
-          ${iptables} -t mangle -A BOX_LOCAL -p udp -m owner --gid-owner ${gid} -j MARK --set-xmark "${fwmark}"
+          [ ${network_mode} = "enhance" ] || ${iptables} -t mangle -A BOX_LOCAL -p tcp -m owner --gid-owner ${gid} -j MARK --set-xmark "${fwmark}" || return 1
+          ${iptables} -t mangle -A BOX_LOCAL -p udp -m owner --gid-owner ${gid} -j MARK --set-xmark "${fwmark}" || return 1
         done
         [ "${iptables}" = "$IPV" ] && log Info "proxy mode: ${proxy_mode}, GID (${gid_list[*]}) transparent proxy."
       fi
       ;;
     *)
       log Debug "proxy mode: ${proxy_mode} < error"
-      [ ${network_mode} = "enhance" ] || ${iptables} -t mangle -A BOX_LOCAL -p tcp -j MARK --set-xmark "${fwmark}"
-      ${iptables} -t mangle -A BOX_LOCAL -p udp -j MARK --set-xmark "${fwmark}"
+      [ ${network_mode} = "enhance" ] || ${iptables} -t mangle -A BOX_LOCAL -p tcp -j MARK --set-xmark "${fwmark}" || return 1
+      ${iptables} -t mangle -A BOX_LOCAL -p udp -j MARK --set-xmark "${fwmark}" || return 1
       [ "${iptables}" = "$IPV" ] && log Info "transparent proxy for all apps."
       ;;
     esac
 
-  ${iptables} -t mangle -I OUTPUT -j BOX_LOCAL
+  ${iptables} -t mangle -I OUTPUT -j BOX_LOCAL || return 1
 
-  ${iptables} -t mangle -N DIVERT
-  ${iptables} -t mangle -F DIVERT
-  ${iptables} -t mangle -A DIVERT -j MARK --set-xmark "${fwmark}"
-  ${iptables} -t mangle -A DIVERT -j ACCEPT
-  [ ${network_mode} = "enhance" ] || ${iptables} -t mangle -I PREROUTING -p tcp -m socket -j DIVERT
+  ${iptables} -t mangle -N BOX_DIVERT || return 1
+  ${iptables} -t mangle -F BOX_DIVERT || return 1
+  ${iptables} -t mangle -A BOX_DIVERT -j MARK --set-xmark "${fwmark}" || return 1
+  ${iptables} -t mangle -A BOX_DIVERT -j ACCEPT || return 1
+  [ ${network_mode} = "enhance" ] || ${iptables} -t mangle -I PREROUTING -p tcp -m socket -j BOX_DIVERT || log Warning "No socket match for DIVERT"
 
   # Disable QUIC
   if [ "${quic}" = "disable" ]; then
-    ${iptables} -A OUTPUT -p udp --dport 443 -j REJECT
-    ${iptables} -A OUTPUT -p udp --dport 80 -j REJECT
+    ${iptables} -A OUTPUT -p udp --dport 443 -j REJECT || return 1
+    ${iptables} -A OUTPUT -p udp --dport 80 -j REJECT || return 1
     # ${iptables} -A OUTPUT -p udp -m multiport --dport 443,80 -j REJECT
     [ "${iptables}" = "$IPV" ] && log Warning "Disabling QUIC"
   fi
@@ -552,51 +560,48 @@ start_tproxy() {
 if [ ${network_mode} != "enhance" ]; then
   # This rule blocks local access to tproxy-port to prevent traffic loopback.
   if [ "${iptables}" = "$IPV" ]; then
-    ${iptables} -A OUTPUT -d 127.0.0.1 -p tcp -m owner --uid-owner "${box_user}" --gid-owner "${box_group}" -m tcp --dport "${tproxy_port}" -j REJECT
+    ${iptables} -A OUTPUT -d 127.0.0.1 -p tcp -m owner --uid-owner "${box_user}" --gid-owner "${box_group}" -m tcp --dport "${tproxy_port}" -j REJECT || return 1
   else
-    ${iptables} -A OUTPUT -d ::1 -p tcp -m owner --uid-owner "${box_user}" --gid-owner "${box_group}" -m tcp --dport "${tproxy_port}" -j REJECT
+    ${iptables} -A OUTPUT -d ::1 -p tcp -m owner --uid-owner "${box_user}" --gid-owner "${box_group}" -m tcp --dport "${tproxy_port}" -j REJECT || return 1
   fi
 fi
 
   if [ "${iptables}" = "$IPV" ]; then
     if [ "${clash_dns_forward}" = "enable" ] && [ "${bin_name}" = "clash" ]; then
-      ${iptables} -t nat -N CLASH_DNS_EXTERNAL
-      ${iptables} -t nat -F CLASH_DNS_EXTERNAL
-      ${iptables} -t nat -A CLASH_DNS_EXTERNAL -p udp --dport 53 -j REDIRECT --to-ports "${clash_dns_port}"
-      ${iptables} -t nat -I PREROUTING -j CLASH_DNS_EXTERNAL
+      ${iptables} -t nat -N CLASH_DNS_EXTERNAL || return 1
+      ${iptables} -t nat -F CLASH_DNS_EXTERNAL || return 1
+      ${iptables} -t nat -A CLASH_DNS_EXTERNAL -p udp --dport 53 -j REDIRECT --to-ports "${clash_dns_port}" || return 1
+      ${iptables} -t nat -I PREROUTING -j CLASH_DNS_EXTERNAL || return 1
 
-      ${iptables} -t nat -N CLASH_DNS_LOCAL
-      ${iptables} -t nat -F CLASH_DNS_LOCAL
-      ${iptables} -t nat -A CLASH_DNS_LOCAL -m owner --uid-owner "${box_user}" --gid-owner "${box_group}" -j RETURN
-      ${iptables} -t nat -A CLASH_DNS_LOCAL -p udp --dport 53 -j REDIRECT --to-ports "${clash_dns_port}"
-      ${iptables} -t nat -I OUTPUT -j CLASH_DNS_LOCAL
+      ${iptables} -t nat -N CLASH_DNS_LOCAL || return 1
+      ${iptables} -t nat -F CLASH_DNS_LOCAL || return 1
+      ${iptables} -t nat -A CLASH_DNS_LOCAL -m owner --uid-owner "${box_user}" --gid-owner "${box_group}" -j RETURN || return 1
+      ${iptables} -t nat -A CLASH_DNS_LOCAL -p udp --dport 53 -j REDIRECT --to-ports "${clash_dns_port}" || return 1
+      ${iptables} -t nat -I OUTPUT -j CLASH_DNS_LOCAL || return 1
     fi
 
     # Fix ICMP (ping), this does not guarantee that the ping result is valid (proxies such as clash do not support forwarding ICMP),just that it returns a result, "--to-destination" can be set to a reachable address.
     if [[ "${bin_name}" == @(clash|sing-box) ]]; then
       if [ -n "${fake_ip_range}" ]; then
-        ${iptables} -t nat -I OUTPUT -d "${fake_ip_range}" -p icmp -j DNAT --to-destination 127.0.0.1
-        ${iptables} -t nat -I PREROUTING -d "${fake_ip_range}" -p icmp -j DNAT --to-destination 127.0.0.1
+        ${iptables} -t nat -I OUTPUT -d "${fake_ip_range}" -p icmp -j DNAT --to-destination 127.0.0.1 || return 1
+        ${iptables} -t nat -I PREROUTING -d "${fake_ip_range}" -p icmp -j DNAT --to-destination 127.0.0.1 || return 1
       fi
     fi
   fi
+  return 0
 }
 
 stop_tproxy() {
   if [ "${iptables}" = "$IPV" ]; then
-    ip rule del fwmark "${fwmark}" table "${table}" pref "${pref}"
-    ip route del local default dev lo table "${table}"
-    ip route flush table "${table}"
-    ip rule del pref "${pref}"
+    grep -qx "rule 4" "$net_state" && ip rule del fwmark "${fwmark}" table "${table}" pref "${pref}"
+    grep -qx "route 4" "$net_state" && ip route del local default dev lo table "${table}"
   else
-    ip -6 rule del fwmark "${fwmark}" table "${table}" pref "${pref}"
-    ip -6 route del local default dev lo table "${table}"
-    ip -6 route flush table "${table}"
-    ip -6 rule del pref "${pref}"
+    grep -qx "rule 6" "$net_state" && ip -6 rule del fwmark "${fwmark}" table "${table}" pref "${pref}"
+    grep -qx "route 6" "$net_state" && ip -6 route del local default dev lo table "${table}"
   fi
 
   ${iptables} -t mangle -D PREROUTING -j BOX_EXTERNAL
-  ${iptables} -t mangle -D PREROUTING -p tcp -m socket -j DIVERT
+  ${iptables} -t mangle -D PREROUTING -p tcp -m socket -j BOX_DIVERT
 
   ${iptables} -t mangle -D OUTPUT -j BOX_LOCAL
 
@@ -609,25 +614,25 @@ stop_tproxy() {
   ${iptables} -t mangle -F BOX_LOCAL
   ${iptables} -t mangle -X BOX_LOCAL
 
-  ${IPV} -t mangle -F LOCAL_IP_V4
-  ${IPV} -t mangle -X LOCAL_IP_V4
-  ${IP6V} -t mangle -F LOCAL_IP_V6
-  ${IP6V} -t mangle -X LOCAL_IP_V6
+  local chain=BOX_LOCAL_IP_V4
+  [ "$iptables" = "$IP6V" ] && chain=BOX_LOCAL_IP_V6
+  $iptables -t mangle -F "$chain"
+  $iptables -t mangle -X "$chain"
 
-  ${iptables} -t mangle -F DIVERT
-  ${iptables} -t mangle -X DIVERT
+  ${iptables} -t mangle -F BOX_DIVERT
+  ${iptables} -t mangle -X BOX_DIVERT
 
-  # flush QUIC
-  ${iptables} -D OUTPUT -p udp -m multiport --dport 443,80 -j REJECT
-  ${iptables} -D OUTPUT -p udp --dport 443 -j REJECT
-  ${iptables} -D OUTPUT -p udp --dport 80 -j REJECT
+  if [ "$quic" = disable ]; then
+    ${iptables} -D OUTPUT -p udp --dport 443 -j REJECT
+    ${iptables} -D OUTPUT -p udp --dport 80 -j REJECT
+  fi
 
-  if [ "${iptables}" = "$IPV" ]; then
-    ${iptables} -D OUTPUT -d 127.0.0.1 -p tcp -m owner --uid-owner "${box_user}" --gid-owner "${box_group}" -m tcp --dport "${tproxy_port}" -j REJECT
-    ${iptables} -D OUTPUT -d 127.0.0.1 -p tcp -m owner --uid-owner 0 --gid-owner 3005 -m tcp --dport "${tproxy_port}" -j REJECT
-  else
-    ${iptables} -D OUTPUT -d ::1 -p tcp -m owner --uid-owner "${box_user}" --gid-owner "${box_group}" -m tcp --dport "${tproxy_port}" -j REJECT
-    ${iptables} -D OUTPUT -d ::1 -p tcp -m owner --uid-owner 0 --gid-owner 3005 -m tcp --dport "${tproxy_port}" -j REJECT
+  if [ "$network_mode" != enhance ]; then
+    if [ "$iptables" = "$IPV" ]; then
+      ${iptables} -D OUTPUT -d 127.0.0.1 -p tcp -m owner --uid-owner "${box_user}" --gid-owner "${box_group}" -m tcp --dport "${tproxy_port}" -j REJECT
+    else
+      ${iptables} -D OUTPUT -d ::1 -p tcp -m owner --uid-owner "${box_user}" --gid-owner "${box_group}" -m tcp --dport "${tproxy_port}" -j REJECT
+    fi
   fi
 
   if [ "${iptables}" = "$IPV" ]; then
@@ -638,256 +643,145 @@ stop_tproxy() {
     ${iptables} -t nat -F CLASH_DNS_LOCAL
     ${iptables} -t nat -X CLASH_DNS_LOCAL
 
-    if [ -n "${fake_ip_range}" ]; then
-      ${iptables} -t nat -D OUTPUT -p icmp -d "${fake_ip_range}" -j DNAT --to-destination 127.0.0.1
-      ${iptables} -t nat -D PREROUTING -p icmp -d "${fake_ip_range}" -j DNAT --to-destination 127.0.0.1
+    if [ "$fake_ip_range" != - ]; then
       ${iptables} -t nat -D OUTPUT -d "${fake_ip_range}" -p icmp -j DNAT --to-destination 127.0.0.1
       ${iptables} -t nat -D PREROUTING -d "${fake_ip_range}" -p icmp -j DNAT --to-destination 127.0.0.1
     fi
   fi
 }
 
-cleanup_iptables() {
+# Restore from the state of the previous start, not from pending settings.
+# Use a subshell so a renew keeps the new mode, PID and interface.
+cleanup_iptables() (
+  network_read || return 0
+  failed=0
   for iptables in "$IPV" "$IP6V"; do
-    iptables="${iptables}" && {
-      stop_redirect
-      stop_tproxy
-      forward -D
-    } >/dev/null 2>&1
-
-    if [ "${iptables}" = "$IP6V" ]; then
-      ${iptables} -D OUTPUT -p udp --destination-port 53 -j DROP >/dev/null 2>&1
-    fi
+    [ "$iptables" = "$IPV" ] || [ "$ipv6" = true ] || continue
+    case "$network_mode" in
+      redirect|mixed|enhance) stop_redirect >/dev/null 2>&1 ;;
+    esac
+    case "$network_mode" in
+      tproxy|enhance) stop_tproxy >/dev/null 2>&1 ;;
+    esac
+    case "$network_mode" in
+      tun|mixed)
+        if $iptables -S BOX_TUN >/dev/null 2>&1; then
+          if $iptables -C FORWARD -j BOX_TUN 2>/dev/null; then
+            $iptables -D FORWARD -j BOX_TUN || failed=1
+          fi
+          $iptables -F BOX_TUN && $iptables -X BOX_TUN || failed=1
+        fi
+        ;;
+    esac
   done
+  if [ "$ipv6" = true ] && $IP6V -S BOX_DNS6 >/dev/null 2>&1; then
+    if $IP6V -C OUTPUT -j BOX_DNS6 2>/dev/null; then
+      $IP6V -D OUTPUT -j BOX_DNS6 || failed=1
+    fi
+    $IP6V -F BOX_DNS6 && $IP6V -X BOX_DNS6 || failed=1
+  fi
+
+  while read -r path before; do
+    case "$path" in
+      unreachable)
+        if ip -6 rule show | grep -Eq "^${before}:[[:space:]]+from all unreachable"; then
+          ip -6 rule del unreachable pref "$before" || failed=1
+        fi
+        ;;
+      /proc/sys/net/*)
+        [ ! -e "$path" ] || echo "$before" > "$path" || failed=1
+        ;;
+    esac
+  done < "$net_state"
+  [ "$failed" = 0 ] && rm -f "$net_state"
+)
+
+start_family() {
+  iptables=$1
+  case "$network_mode" in
+    tun) start_forward ;;
+    mixed) start_forward && start_redirect ;;
+    enhance) start_redirect && start_tproxy ;;
+    tproxy) start_tproxy ;;
+    redirect) start_redirect ;;
+    *) return 1 ;;
+  esac
 }
 
-if [[ "${network_mode}" == @(redirect|mixed|tproxy|enhance) ]]; then
-  case "$1" in
-    enable|renew)
-      box_etc
-      log Info "$IPV + $IP6V"
-      probe_user_group || {
-        log Error "Failed to check BOX user group. Please ensure ${bin_name} kernel is started."
-      }
-
-      find_packages_uid
-      cleanup_iptables
-
-      [ $1 = "renew" ] && log Warning "cleaning up iptables transparent proxy rules."
-
-      case "${network_mode}" in
-        tproxy)
-          log Info "Using Tproxy: tcp + udp."
-          log Info "Creating iptables transparent proxy rules."
-
-          iptables="$IPV"
-          if start_tproxy; then
-            log Info "Creating iptables transparent proxy rules done."
-          else
-            log Error "Creating iptables transparent proxy rules failed."
-            stop_tproxy >/dev/null 2>&1
-          fi
-
-          if [ "${ipv6}" = "true" ]; then
-            log Debug "Using IPv6."
-            ipv6_enable
-            iptables="$IP6V"
-
-            if start_tproxy; then
-              log Info "Creating ip6tables transparent proxy rules done."
-            else
-              log Error "Creating ip6tables transparent proxy rules failed."
-              stop_tproxy >/dev/null 2>&1
-            fi
-          else
-            disable_ipv6
-            log Warning "Disabling IPv6."
-          fi
-        ;;
-        redirect)
-          log Info "Using Redirect: tcp + udp (direct)."
-          log Info "Creating iptables transparent proxy rules."
-
-          iptables="$IPV"
-          if start_redirect; then
-            log Info "Creating iptables transparent proxy rules done."
-          else
-            log Error "Creating iptables transparent proxy rule failed."
-            stop_redirect >/dev/null 2>&1
-          fi
-
-          if [ "${ipv6}" = "true" ]; then
-            log Debug "Using IPv6."
-            ipv6_enable
-            iptables="$IP6V"
-
-            if start_redirect; then
-              log Info "Creating ip6tables transparent proxy rules done."
-            else
-              log Error "Creating ip6tables transparent proxy rule failed."
-              stop_redirect >/dev/null 2>&1
-            fi
-          else
-            disable_ipv6
-            log Warning "Disabling IPv6."
-          fi
-        ;;
-        mixed)
-          log Info "Using Mixed: tcp(redirect) + udp(tun)."
-          log Info "Creating iptables transparent proxy rules."
-
-          iptables="$IPV"
-          probe_tun_device || log Error "tun device: (${tun_device}) not found"
-          forward -I || forward -D >/dev/null 2>&1
-
-          if start_redirect; then
-            log Info "Creating iptables transparent proxy rules done."
-          else
-            log Error "Creating iptables transparent proxy rule failed."
-            stop_redirect >/dev/null 2>&1
-          fi
-
-          if [ "${ipv6}" = "true" ]; then
-            log Debug "Using IPv6."
-            ipv6_enable
-            iptables="$IP6V"
-            forward -I || forward -D >/dev/null 2>&1
-            if start_redirect; then
-              log Info "Creating ip6tables transparent proxy rules done."
-            else
-              log Error "Creating ip6tables transparent proxy rule failed."
-              stop_redirect >/dev/null 2>&1
-            fi
-          else
-            disable_ipv6
-            log Warning "Disabling IPv6."
-          fi
-        ;;
-        enhance)
-          log Info "Using Enhance: tcp(redirect) + udp(tproxy)"
-          log Info "Creating iptables transparent proxy rules."
-
-          iptables="$IPV"
-          if start_redirect && start_tproxy; then
-            log Info "Creating iptables transparent proxy rules done."
-          else
-            log Error "Creating iptables transparent proxy rule failed."
-            stop_redirect >/dev/null 2>&1
-          fi
-
-          if [ "${ipv6}" = "true" ]; then
-            log Debug "Using IPv6."
-            ipv6_enable
-            iptables="$IP6V"
-            if start_redirect && start_tproxy; then
-              log Info "Creating ip6tables transparent proxy rules done."
-            else
-              log Error "Creating ip6tables transparent proxy rule failed."
-              stop_redirect >/dev/null 2>&1
-            fi
-          else
-            disable_ipv6
-            log Warning "Disabling IPv6."
-          fi
-        ;;
-        *)
-          log Error "network_mode: ${network_mode}, unknown"
-          exit 1
-        ;;
-      esac
-      [ $1 = "renew" ] && log Debug "restart iptables transparent proxy rules done."
-      bin_alive && log Info "${bin_name} connected."
-      ;;
-    disable)
-      ipv6_enable
-      probe_user_group || log Error "Failed to check BOX user group. Please ensure ${bin_name} kernel is started."
-      log Warning "Cleaning up iptables transparent proxy rules."
-
-      cleanup_iptables
-
-      log Warning "Cleaning up iptables transparent proxy rules done."
-      ;;
-    help|-h|--help|"")
-      echo "Usage: $0 {enable|disable|renew}"
-      echo
-      echo "Commands:"
-      echo "  enable   - Enable iptables rules"
-      echo "  disable  - Disable iptables rules"
-      echo "  renew    - Reapply or refresh iptables rules"
-      echo
-      echo "Example:"
-      echo "  $0 enable"
-      ;;
-    *)
-      echo "$0: '$1' not found"
-      echo "Run '$0 help' for usage."
-      ;;
-  esac
-else
-  case "$1" in
-    enable|renew)
-      box_etc
-      log Info "$IPV + $IP6V"
-      log Info "Using Tun: tcp + udp."
-
-      probe_user_group || {
-        log Error "Failed to check BOX user group. Please ensure ${bin_name} kernel is started."
-      }
-
-      cleanup_iptables
-      probe_tun_device || log Error "tun device: (${tun_device}) not found"
-      [ $1 = "renew" ] && log Warning "Cleaning up tun rules."
-      iptables="$IPV"
-
-      [ -n "${packages_list}" ] && log Debug "proxy mode: $proxy_mode (${packages_list[*]})"
-
-      if forward -I; then
-        log Info "Create iptables tun rules done."
-      else
-        log Error "Create iptables tun rules failed."
-        forward -D >/dev/null 2>&1
-      fi
-
-      if [ "${ipv6}" = "true" ]; then
-        log Debug "Using IPv6."
-        ipv6_enable
-        iptables="$IP6V"
-        if forward -I; then
-          log Info "Create ip6tables tun rules done."
-        else
-          log Error "Create ip6tables tun rules failed."
-          forward -D >/dev/null 2>&1
+enable_network() {
+  read_config && probe_user_group || return 1
+  box_etc
+  if [ "$network_mode" != tun ]; then
+    find_packages_uid || return 1
+    case "$proxy_mode" in
+      whitelist|white)
+        if [ ! -s "$uid_list" ] && [ -z "${gid_list[*]}" ]; then
+          log Error "No installed applications or GIDs match the whitelist."
+          return 1
+        fi ;;
+      blacklist|black) ;;
+      *) log Error "Unknown proxy mode: $proxy_mode"; return 1 ;;
+    esac
+  fi
+  case "$network_mode" in
+    tun|mixed)
+      # The controller can return before Android has installed the new routes.
+      local tries=0
+      until probe_tun_device; do
+        tries=$((tries + 1))
+        if [ "$tries" -ge 10 ]; then
+          log Error "TUN interface or routing not ready: $tun_device, table $tun_table"
+          return 1
         fi
-      else
-        disable_ipv6
-        log Warning "Disable IPv6."
-      fi
-      [ $1 = "renew" ] && log Info "Restart iptables tun rules done."
-      bin_alive && log Info "${bin_name} connected."
-      ;;
-    disable)
-      ipv6_enable
-      probe_user_group || log Error "Failed to check BOX user group. Please ensure ${bin_name} kernel is started."
-      log Warning "Cleaning up tun rules."
-
-      cleanup_iptables
-
-      log Warning "Cleaning up tun rules done."
-      ;;
-    help|-h|--help|"")
-      echo "Usage: $0 {enable|disable|renew}"
-      echo
-      echo "Commands:"
-      echo "  enable   - Enable iptables rules"
-      echo "  disable  - Disable iptables rules"
-      echo "  renew    - Reapply or refresh iptables rules"
-      echo
-      echo "Example:"
-      echo "  $0 enable"
-      ;;
-    *)
-      echo "$0: '$1' not found"
-      echo "Run '$0 help' for usage."
+        sleep 0.3
+      done
       ;;
   esac
+  printf '%s\n' "$net_boot $saved_pid $bin_name $network_mode $ipv6 $tun_device $tun_table $box_user $box_group $redir_port $tproxy_port ${fake_ip_range:--} $quic" > "$net_state" || return 1
+  setup_network && start_family "$IPV" || return 1
+  if [ "$ipv6" = true ]; then
+    start_family "$IP6V" || return 1
+  fi
+  # All writes succeeded. A contended read must not tear down working rules.
+  if network_check; then
+    forwarding_verified=true
+  elif [ "$?" = 75 ]; then
+    forwarding_verified=false
+  else
+    return 1
+  fi
+}
+
+# A reload transaction is owned by BoxManager. It restores its previous
+# runtime and renews rules itself if the new configuration fails.
+confirm_start() {
+  [ "$1" = reload ] || [ ! -f "$box_run/preparing.json" ] ||
+    "$scripts_dir/box.api" started >> "$box_run/prepare.log" 2>&1
+}
+
+# Serialize changes across independent boot, WebUI and network listeners.
+acquire_network_lock || exit 1
+if [ "$1" = disable ]; then
+  cleanup_iptables
+  exit $?
 fi
+if ! cleanup_iptables || ! enable_network || ! confirm_start "$2"; then
+  log Error "Failed to apply $network_mode forwarding. Cleaning up."
+  cleanup_iptables || log Error "Could not fully restore network settings."
+  if [ "$2" != reload ]; then
+    "$scripts_dir/box.service" stop || log Error "Failed to stop service or restore previous configuration."
+  fi
+  exit 1
+fi
+if [ "$forwarding_verified" = true ]; then
+  log Info "$bin_name connected: $network_mode forwarding ready."
+else
+  log Warning "$network_mode rules installed; xtables busy, verification deferred."
+fi
+rmdir "$lock" 2>/dev/null || :
+trap - EXIT
+if [ "$bin_name" = clash ] && [ "$network_mode" = tun ]; then
+  sh "$scripts_dir/ctwap-dns.sh" >> "$box_run/ctwap-dns.log" 2>&1 ||
+    log Warning "ctwap DNS repair failed; see $box_run/ctwap-dns.log"
+fi
+exit 0
