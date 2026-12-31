@@ -49,7 +49,7 @@ su -c /data/adb/box/scripts/box.tool all
 ### Core configuration
 - For information about selecting a core with `bin_name`, see **Kernel Updates**.
 - Customize each core's configuration file. The service checks it at startup; see `/data/adb/box/run/runs.log` for service logs.
-- For Mihomo, edit the source file (`clash/config.yaml` by default). Box generates `clash/.box-runtime.yaml` on startup and reload. Leave the default blacklist empty to keep your own TUN filters. After changing network settings, restart the service and use `su -c '/data/adb/box/scripts/box.iptables check'` to check the live TUN interface, route and forwarding rules.
+- For Mihomo, edit the source file (`clash/config.yaml` by default). Box generates `clash/.box-runtime.yaml` on startup and reload. Leave the default blacklist empty to keep your own TUN filters. After changing network settings, restart the service and use `su -c '/data/adb/box/scripts/box.iptables check'` to check the live TUN interface, route and forwarding rules. In `tun`/`mixed` modes, if Android resets `ip_forward` to `0` after network or tethering changes, Box automatically restores forwarding via `box.iptables repair-forwarding` so health checks and `ctwap` DNS recovery keep working.
 - **Tip:** `clash` and `sing-box` include scripts for transparent proxying. For further configuration, see the official documentation: [Clash](https://github.com/Dreamacro/clash/wiki/configuration) (the master branch has been deleted) and [sing-box](https://sing-box.sagernet.org/configuration/outbound).
 
 ### App, process, and interface filters
@@ -100,7 +100,7 @@ su -c 'sbfr autostart status'
 
 If `sbfr` is unavailable, use `/data/adb/box/scripts/box.tool autostart off` (or `on`, `status`). Saving the preference does not change the running service. Manual commands and the module action button remain available. Enabled network stop policies can still stop a manually started service.
 
-`manager_service_control=true` independently allows enabling the module in the manager to start the service immediately. Disabling or removing the module always stops it. The KernelSU/APatch module WebUI provides a local service-control page and startup switch that work while the proxy is stopped, plus a link to the core dashboard. Magisk users can use settings, commands or the module action button.
+`manager_service_control=true` independently allows enabling the module in the manager to start the service immediately. Disabling or removing the module always stops it. The KernelSU/APatch module WebUI provides a local service-control page (with live network/`ctwap` DNS status, quick restart/profile switch, layered forwarding/DNS/domestic/overseas diagnostics, Mihomo telemetry, and searchable/clearable timestamped logs) and startup switch that work while the proxy is stopped, plus a link to the core dashboard. Magisk users can use settings, commands or the module action button (`action.sh`, which also prints service state, active mode, network/APN, and `ctwap` DNS status).
 
 Upgrades preserve startup preferences even when other settings are not restored. Legacy `/data/adb/box/manual` is migrated to disabled automatic startup and manager-start linkage. For script-only upgrades, it supplies defaults only for missing new keys; explicit new keys take precedence.
 
@@ -150,7 +150,7 @@ Run these commands whenever you need to update the subscription or Geo database.
 - If your device has a public IP address, you can add it to the internal network in `/data/adb/box/scripts/box.iptables` to prevent traffic loops.
 - BFM service logs are stored in `/data/adb/box/run`.
 - Editing these files requires appropriate permissions. Follow the instructions carefully and verify any configuration changes.
-- IPv6 support (`ipv6`) is disabled by default. Network-state service control is also disabled by default; its settings can enable service control based on Wi-Fi connection state and optional SSID matching.
+- IPv6 support (`ipv6`) is disabled by default. Network-state service control is also disabled by default; its settings can enable service control based on Wi-Fi connection state, optional SSID matching, and `ctwap`-only mobile startup (`use_module_on_ctwap_only`).
 - Optional memory, CPU-set, and I/O cgroup limits are disabled by default (`cgroup_memcg`, `cgroup_cpuset`, and `cgroup_blkio`). Configure their related limit values in `settings.ini` before enabling them.
 
 Run the following commands to view additional usage instructions:
@@ -161,7 +161,7 @@ Run the following commands to view additional usage instructions:
   su -c /data/adb/box/scripts/box.service
   # usage: $0 {start|stop|restart|status|cron|kcron}
   su -c /data/adb/box/scripts/box.iptables
-  # usage: $0 {enable|disable|renew}
+  # usage: $0 {enable|disable|renew|check|repair-forwarding}
 ```
 
 ## Uninstall

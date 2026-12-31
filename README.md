@@ -22,8 +22,8 @@
 
 ## Features
 - Multiple proxy cores and network modes, with configurable app and process filtering.
-- Automatic service start after boot and service control from the manager or command line.
-- Optional network-state controls, scheduled updates, and cgroup resource limits.
+- Automatic service start after boot, resident local daemon, and module WebUI / CLI / action button control with live status summaries.
+- Optional network-state controls (including `ctwap`-only mobile startup), automatic `ctwap` system DNS & `ip_forward` recovery, layered multi-target diagnostics, scheduled updates, and cgroup resource limits.
 
 ## Installation
 Download a release ZIP and install it from the Magisk, KernelSU, or APatch manager. Recovery installation is not supported. KernelSU versions below version code `10670` are not supported.
@@ -67,7 +67,7 @@ When package or GID filters, or an `ignore` interface rule, are configured while
 
 ### Optional settings
 IPv6 support, network-state service control, and cgroup resource limits are disabled by default. To enable them, edit `settings.ini` while BFR is stopped:
-- Network-state service control: `enable_network_service_control`, `use_module_on_wifi_disconnect`, `use_module_on_wifi`, and the SSID matching options.
+- Network-state service control: `enable_network_service_control`, `use_module_on_wifi_disconnect`, `use_module_on_ctwap_only` (start only on `ctwap` mobile APN and stop on other mobile APNs), `use_module_on_wifi`, and the SSID matching options.
 - Resource limits: `cgroup_memcg` / `memcg_limit`, `cgroup_cpuset` / `allow_cpu`, and `cgroup_blkio` / `weight`.
 - IPv6 support: `ipv6`.
 - Configure subscription and Geo updates in **Subscriptions → Schedule**. The initial schedule is imported from `settings.ini` and defaults to `0 0,6,12,18 * * *` (four times daily).
@@ -101,9 +101,12 @@ su -c 'sbfr autostart status'
 
 If `sbfr` is not on your PATH, use `/data/adb/box/scripts/box.tool autostart off|on|status`. Saving this preference does not start or stop the current service. Network stop policies, if enabled, still apply to manually started services.
 
-The independent `manager_service_control=true` setting allows enabling the module in the manager to start it immediately. Disabling or removing the module always stops its service. The module action button and start/stop commands work with either startup preference.
+The independent `manager_service_control=true` setting allows enabling the module in the manager to start it immediately. Disabling or removing the module always stops its service. The module action button (`action.sh`) toggles the service and prints the live service state, active mode, network type/APN, and `ctwap` DNS check summary.
 
-SukiSU Ultra/KernelSU/APatch's module UI provides five settings-style pages: Overview, Subscriptions, Network, Tasks and Settings. It works while the proxy is stopped. Features include subscription CRUD, scheduled updates, durable task results, app/network filters, validated configuration profiles, core maintenance and rollback, backups and diagnostics. Magisk users can use the configuration file, command line and module action button.
+SukiSU Ultra/KernelSU/APatch's module UI provides five settings-style pages: Overview, Subscriptions, Network, Tasks and Settings. It works while the proxy is stopped. Features include:
+- **Overview**: live network & `ctwap` DNS status (with one-tap DNS recovery when missing), quick restart/stop/profile switching, and recent Mihomo error alerts.
+- **Diagnostics & Logs**: layered multi-target connection test (forwarding rules, system DNS, domestic HTTPS, and overseas HTTPS in parallel with guided next actions), Mihomo active connection telemetry, human-readable timestamps for daemon/`ctwap` logs, and log search, error-only filtering, copy, scroll-to-bottom, and clear tools.
+- **Management**: subscription CRUD, scheduled updates, durable task results, app/network filters (with selected-first sorting and selected-only filter), validated configuration profiles, core maintenance and rollback, and backups. Magisk users can use the configuration file, command line and module action button.
 
 Mihomo accepts native YAML/JSON configurations or node feeds containing a `proxies` array; sing-box accepts complete native JSON configurations. Other cores do not expose subscription updates. The bundled Android backend needs Android 8 or later and includes a YAML parser for Mihomo.
 
@@ -111,7 +114,7 @@ For pure Mihomo TUN, select **Mihomo / Clash → TUN** and restart the service. 
 
 If traffic stops when you leave the manager, run `su -c '/data/adb/box/scripts/box.iptables check'` while it is in the background. This checks the core's freezer group, live interface, route and forwarding rules. If an older process is still in the manager's app group, restart the service after upgrading. Reloading a subscription does not move the running process.
 
-If this check returns `BOX_XTABLES_BUSY` (exit 75), the firewall lock prevented verification. Leave the proxy running and check again after the next health poll.
+If this check returns `BOX_XTABLES_BUSY` (exit 75), the firewall lock prevented verification. Leave the proxy running and check again after the next health poll. In `tun` / `mixed` modes, if Android resets `ip_forward` to `0` after network or tethering changes, the daemon, `net.inotify`, and `ctwap-dns.sh` automatically restore forwarding via `box.iptables repair-forwarding` so TUN checks and `ctwap` DNS recovery are not blocked.
 
 The update scheduler is separate from the proxy. To switch to a downloaded subscription, use its cached configuration, then apply it from Overview. No new download is required. A successful update removes superseded cache files once no running, pending or saved configuration uses them. Identical downloads reuse the same file. Box does not keep automatic configuration history; export a backup or save a profile if you want to keep a version.
 
@@ -125,7 +128,7 @@ Run `box.tool help` to see all available commands:
 su -c /data/adb/box/scripts/box.tool help
 ```
 
-Commands include `check`, `geosub`, `geox`, `subs`, `upkernel`, `upxui`, `upyq`, `upcurl`, `reload`, `webroot`, `memcg`, `cpuset`, `blkio`, `bond0`, `bond1`, and `all`. The `subs` command documents subscription updates for `clash` only. Service commands are `start`, `stop`, `restart`, `status`, `cron`, and `kcron`; firewall commands are `enable`, `disable`, and `renew`.
+Commands include `check`, `geosub`, `geox`, `subs`, `upkernel`, `upxui`, `upyq`, `upcurl`, `reload`, `webroot`, `memcg`, `cpuset`, `blkio`, `bond0`, `bond1`, and `all`. The `subs` command documents subscription updates for `clash` only. Service commands are `start`, `stop`, `restart`, `status`, `cron`, and `kcron`; firewall commands are `enable`, `disable`, `renew`, `check`, and `repair-forwarding`.
 
 Logs are stored in `/data/adb/box/run`. For more detailed configuration guidance, see the [English guide](docs/index_en.md), [Indonesian guide](docs/index_id.md), and [Chinese guide](docs/index_zh.md).
 
